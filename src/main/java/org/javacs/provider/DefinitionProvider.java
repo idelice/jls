@@ -473,6 +473,11 @@ public class DefinitionProvider {
         var trees = task.trees;
         var path = trees.getPath(element);
         LOG.fine("[def] findDefinitions kind=" + element.getKind() + " name=" + element.getSimpleName() + " getPath=" + (path != null ? "found" : "null"));
+        if (path != null && element instanceof ExecutableElement && LombokAnnotations.isGeneratedMember(element)) {
+            // Lombok stubs have a tree but no real source span; navigate to the backing field instead.
+            var field = resolveLombokField(element, element.getSimpleName().toString(), task.elements);
+            if (!field.isEmpty()) return field;
+        }
         if (path == null) {
             if (compiler.lombokPresentOnClasspath()) {
                 var rawClassName = className(element);

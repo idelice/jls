@@ -251,14 +251,12 @@ public class GotoTest {
         assertThat(doGoto(file, 8, 10), hasItem("LombokInheritedPojoMembers.java:14"));
     }
 
-    @Ignore("same-file Lombok accessor edge case; cross-file works in a real editor")
     @Test
     public void gotoWorkspaceLombokAccessorResolvesToBackingField() {
         var file = "/org/javacs/example/LombokFieldReferences.java";
         assertThat(doGoto(file, 10, 13), hasItem("LombokFieldReferences.java:7"));
     }
 
-    @Ignore("same-file Lombok accessor edge case; cross-file works in a real editor")
     @Test
     public void gotoInheritedLombokAccessorResolvesToBaseField() {
         var file = "/org/javacs/example/LombokInheritedAccessorNavigation.java";
@@ -297,7 +295,6 @@ public class GotoTest {
         assertThat(doGoto(file, 16, 19), hasItem("LombokBuilderTest.java:10"));
     }
 
-    @Ignore("same-file Lombok accessor edge case; cross-file works in a real editor")
     @Test
     public void gotoLombokValueResolvesToField() {
         var file = "/org/javacs/example/LombokValueTest.java";
