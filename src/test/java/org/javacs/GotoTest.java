@@ -202,11 +202,16 @@ public class GotoTest {
         assertThat(suggestions, hasItem("ContainsGotoPackagePrivate.java:4"));
     }
 
-    @Ignore("needs gson sources jar on the classpath (offline)")
     @Test
     public void gsonSourceJar() {
         var file = "/org/javacs/example/GotoGuava.java";
         assertThat(doGoto(file, 7, 15, false), hasItem(startsWith("Gson.java:")));
+    }
+
+    @Test
+    public void gotoExternalBinaryMethod() {
+        var file = "/org/javacs/example/GotoExternalBinaryMethod.java";
+        assertThat(doGoto(file, 8, 14, false), hasItem("Gson.java:645"));
     }
 
     @Test
@@ -299,6 +304,29 @@ public class GotoTest {
     public void gotoLombokValueResolvesToField() {
         var file = "/org/javacs/example/LombokValueTest.java";
         assertThat(doGoto(file, 11, 15), hasItem("LombokValueTest.java:7"));
+    }
+
+    @Test
+    public void gotoCrossFileLombokSetterResolvesToField() {
+        var file = "/org/javacs/example/LombokCrossTypeDiagnostics.java";
+        assertThat(doGoto(file, 6, 15), hasItem("LombokCrossTypeModel.java:7"));
+    }
+
+    @Test
+    public void gotoCrossFileLombokGetterResolvesToField() {
+        var file = "/org/javacs/example/LombokCrossTypeDiagnostics.java";
+        assertThat(doGoto(file, 7, 15), hasItem("LombokCrossTypeModel.java:7"));
+    }
+
+    @Test
+    public void gotoComment() {
+        assertThat(doGoto(file, 9, 15), empty());
+    }
+
+    @Test
+    public void gotoPackageName() {
+        var file = "/org/javacs/example/GotoGuava.java";
+        assertThat(doGoto(file, 3, 12), empty());
     }
 
     private static final JavaLanguageServer server = LanguageServerFixture.getJavaLanguageServer();
