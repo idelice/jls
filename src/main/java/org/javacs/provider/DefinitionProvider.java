@@ -7,7 +7,9 @@ import java.util.List;
 import java.util.Optional;
 import java.util.logging.Logger;
 import com.sun.source.tree.MemberSelectTree;
+import com.sun.source.tree.MethodTree;
 import com.sun.source.tree.VariableTree;
+import com.sun.source.util.TreePath;
 import javax.lang.model.element.Element;
 import javax.lang.model.element.ExecutableElement;
 import javax.lang.model.element.ElementKind;
@@ -44,20 +46,17 @@ public class DefinitionProvider {
     }
 
     public List<Location> find() {
-        var start = System.currentTimeMillis();
         try (var task = compiler.compile(file)) {
             return findInScope(task);
-        } finally {
-            LOG.fine("[def] goto-definition " + file.getFileName() + ":" + line + ":" + column + " completed in " + (System.currentTimeMillis() - start) + "ms");
         }
     }
 
     private List<Location> findInScope(CompileTask task) {
-            var element = NavigationHelper.findElement(task, file, line, column);
+            var cursor = NavigationHelper.findPath(task, file, line, column);
+            var element = NavigationHelper.findElement(task, cursor);
             if (element == null) { LOG.fine("[def] element=null"); return NOT_SUPPORTED; }
             LOG.fine("[def] element=" + element.getKind() + " " + element + " type=" + element.asType().getKind());
             if (element.asType().getKind() == TypeKind.ERROR) {
-                LOG.fine("[def] branch=ERROR kind=" + element.getKind() + " name=" + element.getSimpleName());
                 if (compiler.lombokPresentOnClasspath()) {
                     var memberName = element.getSimpleName().toString();
                     var result = resolveLombokField(element, memberName, task.elements);
@@ -69,26 +68,22 @@ public class DefinitionProvider {
                 return findError(task, element);
             }
             if (NavigationHelper.isLocal(element)) {
-                LOG.fine("[def] branch=isLocal kind=" + element.getKind() + " name=" + element.getSimpleName());
-                var result = findDefinitions(task, element);
+                var result = findDefinitions(task, element, cursor);
                 LOG.fine("[def] return=findDefinitions size=" + result.size());
                 return result;
             }
             var className = className(element);
-            LOG.fine("[def] branch=not-local className=" + className + " kind=" + element.getKind());
             if (className.isEmpty()) { LOG.fine("[def] return=NOT_SUPPORTED className=empty"); return NOT_SUPPORTED; }
             var otherFile = compiler.findAnywhere(className);
             LOG.fine("[def] findAnywhere(" + className + ")=" + (otherFile.isPresent() ? otherFile.get() : "empty"));
             if (otherFile.isEmpty()) {
-                var localDefs = findDefinitions(task, element);
+                var localDefs = findDefinitions(task, element, cursor);
                 if (!localDefs.isEmpty()) { LOG.fine("[def] return=findDefinitions-in-file"); return localDefs; }
                 if (compiler.lombokPresentOnClasspath()) {
-                    LOG.fine("[def] branch=lombok-fallback classname=" + className);
                     var memberName = element.getSimpleName().toString();
                     var result = resolveLombokField(element, memberName, task.elements);
                     if (!result.isEmpty()) { LOG.fine("[def] return=lombok-fallback"); return result; }
                 }
-                LOG.fine("[def] branch=decompile-fallback");
                 var decompiled = compiler.decompileClass(className);
                 if (decompiled.isPresent()) {
                     return findInDecompiledClass(task, element, className, decompiled.get());
@@ -97,12 +92,10 @@ public class DefinitionProvider {
                 return List.of();
             }
             if (otherFile.get().toUri().equals(file.toUri())) {
-                LOG.fine("[def] branch=same-file");
-                var result = findDefinitions(task, element);
+                var result = findDefinitions(task, element, cursor);
                 LOG.fine("[def] return=findDefinitions-same-file size=" + result.size());
                 return result;
             }
-            LOG.fine("[def] branch=other-file " + otherFile.get());
             var parse = compiler.parse(otherFile.get());
             var tree = FindHelper.findType(parse, className);
             if (element instanceof ExecutableElement method) {
@@ -456,15 +449,7 @@ public class DefinitionProvider {
         return "";
     }
 
-    private List<Location> tryDeclarationNavigation(CompileTask task, Element element) {
-        if (element instanceof ExecutableElement method && canOverride(method)) {
-            var decl = navigateToDeclaration(task, method);
-            if (!decl.isEmpty()) return decl;
-        }
-        return navigateToRecordComponent(task, element);
-    }
-
-    private List<Location> findDefinitions(CompileTask task, Element element) {
+    private List<Location> findDefinitions(CompileTask task, Element element, TreePath cursor) {
         if (compiler.lombokPresentOnClasspath() && element instanceof ExecutableElement method) {
             var builderField = resolveLombokBuilderField(
                     element, method.getSimpleName().toString(), task.elements);
@@ -472,7 +457,7 @@ public class DefinitionProvider {
         }
         var trees = task.trees;
         var path = trees.getPath(element);
-        LOG.fine("[def] findDefinitions kind=" + element.getKind() + " name=" + element.getSimpleName() + " getPath=" + (path != null ? "found" : "null"));
+        LOG.fine("[def] findDefinitions getPath=" + (path != null ? "found" : "null"));
         if (path != null && element instanceof ExecutableElement && LombokAnnotations.isGeneratedMember(element)) {
             // Lombok stubs have a tree but no real source span; navigate to the backing field instead.
             var field = resolveLombokField(element, element.getSimpleName().toString(), task.elements);
@@ -490,11 +475,11 @@ public class DefinitionProvider {
                     return resolveLombokField(element, memberName, task.elements);
                 }
             }
-            var decl = tryDeclarationNavigation(task, element);
-            if (!decl.isEmpty()) return decl;
-            return List.of();
+            // No tree here means the cursor is on a usage: go to the resolved member, not a super method.
+            return navigateToRecordComponent(task, element);
         }
-        if (element instanceof ExecutableElement method && canOverride(method)) {
+        if (cursor.getLeaf() instanceof MethodTree
+                && element instanceof ExecutableElement method && canOverride(method)) {
             var decl = navigateToDeclaration(task, method);
             if (!decl.isEmpty()) return decl;
         }

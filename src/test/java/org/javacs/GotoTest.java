@@ -287,6 +287,18 @@ public class GotoTest {
     }
 
     @Test
+    public void gotoOverrideMethodCallOnBaseResolvesToBaseDeclaration() {
+        var file = "/org/javacs/example/OverrideHierarchy.java";
+        assertThat(doGoto(file, 16, 21), hasItem("OverrideHierarchy.java:4"));
+    }
+
+    @Test
+    public void gotoOverrideMethodCallOnChildResolvesToChildDeclaration() {
+        var file = "/org/javacs/example/OverrideHierarchy.java";
+        assertThat(doGoto(file, 16, 38), hasItem("OverrideHierarchy.java:9"));
+    }
+
+    @Test
     public void gotoUnqualifiedStaticMethodOnEnclosingType() {
         // `create` on line 5 of GotoUnqualifiedStaticMethod.java is a static method on the same
         // nested record. selectUnqualifiedMethodSymbol must also probe staticContext=true.
