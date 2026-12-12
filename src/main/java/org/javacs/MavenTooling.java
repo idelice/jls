@@ -16,15 +16,11 @@ import java.nio.file.Paths;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.PosixFilePermission;
-import java.time.Duration;
-import java.time.Instant;
 import java.util.*;
 import java.util.logging.Logger;
-import java.util.stream.Stream;
 import javax.xml.parsers.DocumentBuilderFactory;
 import org.w3c.dom.Document;
 import org.w3c.dom.Element;
-import org.w3c.dom.Node;
 import org.w3c.dom.NodeList;
 
 /**
@@ -36,10 +32,10 @@ public final class MavenTooling {
     private static final Gson GSON = new GsonBuilder().disableHtmlEscaping().create();
     private static final int CACHE_VERSION = 9;
 
-    static final Path NOT_FOUND = Paths.get("");
-
-    private static final String EFFECTIVE_POM =
-            "org.apache.maven.plugins:maven-help-plugin:3.5.2:effective-pom";
+    /** Any goal builds the reactor and fires the extension's afterProjectsRead hook. help:help is
+     * cheap and needs no effective-pom computation. */
+    private static final String REACTOR_GOAL =
+            "org.apache.maven.plugins:maven-help-plugin:3.5.2:help";
 
     private MavenTooling() {}
 
@@ -119,76 +115,6 @@ public final class MavenTooling {
         return false;
     }
 
-    static ModuleGraph parseEffectivePomModuleGraph(Path workspaceRoot, Document document) {
-        var projectElements = effectiveProjects(document);
-        if (projectElements.isEmpty()) {
-            return ModuleGraph.EMPTY;
-        }
-
-        var projects = projectElements.stream().map(EffectiveProject::new).toList();
-        EffectiveProject rootProject;
-        if (projects.size() == 1) {
-            rootProject = projects.getFirst();
-        } else {
-            rootProject = findEffectiveProject(workspaceRoot.resolve("pom.xml"), projects, Set.of());
-            if (rootProject == null) {
-                return ModuleGraph.EMPTY;
-            }
-        }
-
-        var modules = new LinkedHashMap<String, ResolvedModule>();
-        if (!collectEffectiveModules(
-                workspaceRoot.toAbsolutePath().normalize(),
-                workspaceRoot.toAbsolutePath().normalize(),
-                rootProject,
-                projects,
-                modules,
-                new HashSet<>())) {
-            return ModuleGraph.EMPTY;
-        }
-
-        var coordinates = new HashMap<String, String>();
-        for (var entry : modules.entrySet()) coordinates.put(entry.getValue().project.coordinates(), entry.getKey());
-
-        var result = new LinkedHashMap<String, ModuleGraph.ModuleInfo>();
-        for (var entry : modules.entrySet()) {
-            var module = entry.getValue();
-            var project = module.project;
-            var dependencies = project.dependencies.stream()
-                    .filter(MavenDependency::onMainClasspath)
-                    .map(dependency -> coordinates.get(dependency.coordinates()))
-                    .filter(Objects::nonNull)
-                    .distinct()
-                    .toList();
-            var testDependencies = project.dependencies.stream()
-                    .filter(MavenDependency::onTestClasspath)
-                    .map(dependency -> coordinates.get(dependency.coordinates()))
-                    .filter(Objects::nonNull)
-                    .distinct()
-                    .toList();
-            var sourceDirs = Stream.of(project.mainSourceDir, project.testSourceDir)
-                    .filter(Objects::nonNull)
-                    .toList();
-            var compilerArgs = parseCompilerArgs(project.element);
-            var sourceCompatibility = compilerArgs.size() < 2 ? null : compilerArgs.get(1);
-            result.put(entry.getKey(), new ModuleGraph.ModuleInfo(
-                    entry.getKey(),
-                    module.directory,
-                    sourceDirs,
-                    project.testSourceDir == null ? List.of() : List.of(project.testSourceDir),
-                    project.mainOutputDir,
-                    project.testOutputDir,
-                    List.of(),
-                    dependencies,
-                    testDependencies,
-                    sourceCompatibility,
-                    compilerArgs,
-                    project.artifactId,
-                    project.coordinates()));
-        }
-        return new ModuleGraph(Collections.unmodifiableMap(result));
-    }
-
     private static ModuleGraph resolveMavenModel(
             Path pomXml, Path mavenHome, Map<String, String> envVars) {
         var cacheHome = cacheHome(envVars);
@@ -200,181 +126,135 @@ public final class MavenTooling {
         }
         CacheAudit.miss("infer_config.maven_model");
 
-        var effectivePom = mvnEffectivePom(pomXml, envVars);
-        if (effectivePom == NOT_FOUND) {
-            return ModuleGraph.EMPTY;
-        }
-        try {
-            var document = parseXml(effectivePom);
-            if (document == null) {
-                return ModuleGraph.EMPTY;
-            }
-            var graph = parseEffectivePomModuleGraph(normalizePath(pomXml).getParent(), document);
+        var graph = resolveModuleGraphFromExtension(pomXml, envVars);
+        if (graph != ModuleGraph.EMPTY) {
             storeCachedMavenModel(pomXml, mavenHome, cacheHome, graph);
             CacheAudit.store("infer_config.maven_model");
-            return graph;
+        }
+        return graph;
+    }
+
+    /** Ask the Maven extension to dump the effective module model in one run. */
+    private static ModuleGraph resolveModuleGraphFromExtension(Path pomXml, Map<String, String> envVars) {
+        var buildRoot = normalizePath(pomXml).getParent();
+        Path output = null;
+        try {
+            output = Files.createTempFile("jls-module-graph", ".properties");
+            var command = List.of(findMvnCommand(buildRoot, envVars), "--batch-mode",
+                    "-Dmaven.ext.class.path=" + dependencyExtension(),
+                    "-Djls.dependencies.graph=" + output,
+                    REACTOR_GOAL);
+            var process = trackProcess(new ProcessBuilder(command).directory(buildRoot.toFile())
+                    .redirectError(ProcessBuilder.Redirect.INHERIT)
+                    .redirectOutput(ProcessBuilder.Redirect.DISCARD).start());
+            int exit;
+            try { exit = process.waitFor(); } finally { untrackProcess(process); }
+            if (!Files.exists(output)) return ModuleGraph.EMPTY;
+            if (exit != 0) LOG.warning("[maven] module_graph exit=" + exit);
+            var properties = new Properties();
+            try (var input = Files.newInputStream(output)) { properties.load(input); }
+            return parseModuleGraphFromProperties(buildRoot, properties);
+        } catch (InterruptedException failure) {
+            Thread.currentThread().interrupt();
+            return ModuleGraph.EMPTY;
+        } catch (IOException | RuntimeException failure) {
+            LOG.warning("[maven] module_graph_failed cause=" + failure.getMessage());
+            return ModuleGraph.EMPTY;
         } finally {
-            deleteIfExists(effectivePom);
+            if (output != null) deleteIfExists(output);
         }
     }
 
-    private record ResolvedModule(Path directory, EffectiveProject project) {}
-
-    private static final class EffectiveProject {
-        final Element element;
-        final String groupId;
-        final String artifactId;
-        final String declaredArtifactId;
-        final PomIdentity parent;
-        final String version;
-        final List<String> modules;
-        final List<MavenDependency> dependencies;
-        final Path mainSourceDir;
-        final Path testSourceDir;
-        final Path mainOutputDir;
-        final Path testOutputDir;
-
-        EffectiveProject(Element element) {
-            this.element = element;
-            this.groupId = textOf(element, "groupId");
-            this.artifactId = textOf(element, "artifactId");
-            this.declaredArtifactId = declaredArtifactId(element);
-            this.parent = pomIdentity(firstChild(element, "parent"));
-            this.version = textOf(element, "version");
-            this.modules = childTexts(firstChild(element, "modules"), "module");
-            var dependenciesElement = firstChild(element, "dependencies");
-            var dependencies = new ArrayList<MavenDependency>();
-            if (dependenciesElement != null) {
-                for (var dependency : elements(dependenciesElement.getChildNodes())) {
-                    if (!"dependency".equals(elementName(dependency))) continue;
-                    var scope = textOf(dependency, "scope");
-                    var groupId = textOf(dependency, "groupId");
-                    var artifactId = textOf(dependency, "artifactId");
-                    var version = textOf(dependency, "version");
-                    if (isConcrete(groupId) && isConcrete(artifactId) && isConcrete(version)) {
-                        dependencies.add(new MavenDependency(
-                                groupId + ":" + artifactId + ":" + version,
-                                scope));
-                    }
-                }
+    private static ModuleGraph parseModuleGraphFromProperties(Path buildRoot, Properties properties) {
+        var keys = new ArrayList<String>();
+        for (var name : properties.stringPropertyNames()) {
+            if (name.endsWith(".basedir")) keys.add(name.substring(0, name.length() - ".basedir".length()));
+        }
+        var paths = new HashMap<String, String>();
+        for (var key : keys) {
+            var basedir = Paths.get(property(properties, key + ".basedir")).toAbsolutePath().normalize();
+            paths.put(key, projectPath(buildRoot, basedir));
+        }
+        var result = new LinkedHashMap<String, ModuleGraph.ModuleInfo>();
+        for (var key : keys) {
+            var basedir = Paths.get(property(properties, key + ".basedir")).toAbsolutePath().normalize();
+            var sourceDirs = new ArrayList<Path>();
+            sourceDirs.addAll(pathsFrom(properties, key + ".source."));
+            sourceDirs.addAll(pathsFrom(properties, key + ".testsource."));
+            var testSourceDirs = pathsFrom(properties, key + ".testsource.");
+            var out = property(properties, key + ".out");
+            var testOut = property(properties, key + ".testout");
+            var compilerArgs = stringsFrom(properties, key + ".compilerArg.");
+            var sourceCompatibility = compilerArgs.size() < 2 ? null : compilerArgs.get(1);
+            var mainDeps = new ArrayList<String>();
+            var testDeps = new ArrayList<String>();
+            for (var dep : stringsFrom(properties, key + ".dep.")) {
+                var target = paths.get(depKey(dep));
+                if (target == null) continue;
+                if (onMainClasspath(depScope(dep))) mainDeps.add(target);
+                if (onTestClasspath(depScope(dep))) testDeps.add(target);
             }
-            this.dependencies = List.copyOf(dependencies);
-            var build = firstChild(element, "build");
-            this.mainSourceDir = exactPath(textOf(build, "sourceDirectory"));
-            this.testSourceDir = exactPath(textOf(build, "testSourceDirectory"));
-            this.mainOutputDir = exactPath(textOf(build, "outputDirectory"));
-            this.testOutputDir = exactPath(textOf(build, "testOutputDirectory"));
+            var modulePath = paths.get(key);
+            result.put(modulePath, new ModuleGraph.ModuleInfo(
+                    modulePath,
+                    basedir,
+                    List.copyOf(sourceDirs),
+                    List.copyOf(testSourceDirs),
+                    out.isEmpty() ? null : Paths.get(out).toAbsolutePath().normalize(),
+                    testOut.isEmpty() ? null : Paths.get(testOut).toAbsolutePath().normalize(),
+                    List.of(),
+                    List.copyOf(mainDeps.stream().distinct().toList()),
+                    List.copyOf(testDeps.stream().distinct().toList()),
+                    sourceCompatibility,
+                    List.copyOf(compilerArgs),
+                    property(properties, key + ".artifactId"),
+                    property(properties, key + ".groupId") + ":"
+                            + property(properties, key + ".artifactId") + ":"
+                            + property(properties, key + ".version")));
         }
-
-        String coordinates() {
-            return groupId + ":" + artifactId + ":" + version;
-        }
+        return new ModuleGraph(Collections.unmodifiableMap(result));
     }
 
-    private record MavenDependency(String coordinates, String scope) {
-        boolean onMainClasspath() {
-            return scope == null
-                    || scope.isBlank()
-                    || "compile".equals(scope)
-                    || "provided".equals(scope)
-                    || "system".equals(scope);
-        }
-
-        boolean onTestClasspath() {
-            return !"import".equals(scope);
-        }
+    private static String property(Properties properties, String key) {
+        var value = properties.getProperty(key);
+        return value == null ? "" : value;
     }
 
-    private static List<Element> effectiveProjects(Document document) {
-        var root = document.getDocumentElement();
-        if ("project".equals(elementName(root))) return List.of(root);
-        return elements(root.getChildNodes()).stream()
-                .filter(element -> "project".equals(elementName(element)))
-                .toList();
+    private static List<String> stringsFrom(Properties properties, String prefix) {
+        var result = new ArrayList<String>();
+        for (int i = 0; ; i++) {
+            var value = properties.getProperty(prefix + i);
+            if (value == null) break;
+            result.add(value);
+        }
+        return result;
     }
 
-    private static boolean collectEffectiveModules(
-            Path workspaceRoot,
-            Path moduleDir,
-            EffectiveProject project,
-            List<EffectiveProject> allProjects,
-            Map<String, ResolvedModule> modules,
-            Set<EffectiveProject> used) {
-        if (!used.add(project)) return false;
-        var projectPath = projectPath(workspaceRoot, moduleDir);
-        modules.put(projectPath, new ResolvedModule(moduleDir, project));
-        for (var moduleName : project.modules) {
-            var childDir = moduleDir.resolve(moduleName).toAbsolutePath().normalize();
-            var childPom = childDir.resolve("pom.xml");
-            var childProject = findEffectiveProject(childPom, allProjects, used);
-            if (childProject == null
-                    || !collectEffectiveModules(workspaceRoot, childDir, childProject, allProjects, modules, used)) {
-                return false;
-            }
+    private static List<Path> pathsFrom(Properties properties, String prefix) {
+        var result = new ArrayList<Path>();
+        for (var value : stringsFrom(properties, prefix)) {
+            if (!value.isEmpty()) result.add(Paths.get(value).toAbsolutePath().normalize());
         }
-        return true;
+        return result;
     }
 
-    private static EffectiveProject findEffectiveProject(
-            Path pom, List<EffectiveProject> projects, Set<EffectiveProject> used) {
-        var document = parseXml(pom);
-        if (document == null) return null;
-        var identity = pomIdentity(document.getDocumentElement());
-        if (identity == null || identity.artifactId == null || identity.artifactId.isBlank()) return null;
-        var matches = projects.stream()
-                .filter(project -> !used.contains(project))
-                .filter(project -> identity.matches(project))
-                .toList();
-        if (matches.size() > 1) {
-            matches = matches.stream().filter(identity::matchesParent).toList();
-        }
-        return matches.size() == 1 ? matches.getFirst() : null;
+    private static String depKey(String dep) {
+        var parts = dep.split(":");
+        return parts.length >= 3 ? parts[0] + "." + parts[1] + "." + parts[2] : null;
     }
 
-    private record PomIdentity(String groupId, String artifactId, String version, PomIdentity parent) {
-        boolean matches(EffectiveProject project) {
-            if (!artifactId.equals(project.artifactId) && !artifactId.equals(project.declaredArtifactId)) return false;
-            if (isConcrete(groupId) && !groupId.equals(project.groupId)) return false;
-            return !isConcrete(version) || version.equals(project.version);
-        }
-
-        boolean matchesParent(EffectiveProject project) {
-            if (parent != null && project.parent != null) {
-                if (isConcrete(parent.groupId) && !parent.groupId.equals(project.parent.groupId)) return false;
-                if (isConcrete(parent.artifactId) && !parent.artifactId.equals(project.parent.artifactId)) return false;
-                if (isConcrete(parent.version) && !parent.version.equals(project.parent.version)) return false;
-            }
-            return true;
-        }
+    private static String depScope(String dep) {
+        var parts = dep.split(":");
+        return parts.length > 3 ? parts[3] : null;
     }
 
-    private static String declaredArtifactId(Element project) {
-        var artifactId = firstChild(project, "artifactId");
-        if (artifactId == null) return null;
-        for (Node node = artifactId.getNextSibling(); node != null; node = node.getNextSibling()) {
-            if (node.getNodeType() == Node.TEXT_NODE && node.getTextContent().isBlank()) continue;
-            if (node.getNodeType() != Node.COMMENT_NODE) break;
-            var origin = node.getTextContent().trim();
-            var line = origin.lastIndexOf(", line ");
-            if (line != -1) origin = origin.substring(0, line);
-            var firstColon = origin.indexOf(':');
-            var lastColon = origin.lastIndexOf(':');
-            if (firstColon != -1 && lastColon > firstColon) {
-                return origin.substring(firstColon + 1, lastColon);
-            }
-            break;
-        }
-        return artifactId.getTextContent().trim();
+    private static boolean onMainClasspath(String scope) {
+        return scope == null || scope.isBlank() || "compile".equals(scope)
+                || "provided".equals(scope) || "system".equals(scope);
     }
 
-    private static PomIdentity pomIdentity(Element project) {
-        if (project == null) return null;
-        var parent = firstChild(project, "parent");
-        var groupId = textOf(project, "groupId");
-        if (groupId == null) groupId = textOf(parent, "groupId");
-        var version = textOf(project, "version");
-        if (version == null) version = textOf(parent, "version");
-        return new PomIdentity(groupId, textOf(project, "artifactId"), version, pomIdentity(parent));
+    private static boolean onTestClasspath(String scope) {
+        return !"import".equals(scope);
     }
 
     private static String projectPath(Path workspaceRoot, Path moduleDir) {
@@ -394,16 +274,6 @@ public final class MavenTooling {
             if (value != null && !value.isBlank()) values.add(value.trim());
         }
         return List.copyOf(values);
-    }
-
-    private static Path exactPath(String value) {
-        if (!isConcrete(value)) return null;
-        try {
-            var path = Paths.get(value);
-            return path.isAbsolute() ? path.normalize() : null;
-        } catch (RuntimeException e) {
-            return null;
-        }
     }
 
     private static boolean isConcrete(String value) {
@@ -426,17 +296,8 @@ public final class MavenTooling {
         var needsResolution = classpath == null || sourceRoots == null || classpath.stream().anyMatch(path -> !Files.exists(path));
         if (needsResolution) {
             var resolved = resolveSourceDependencies(buildRoot, envVars, module, selector);
-            var cache = new LinkedHashMap<String, Set<Path>>();
-            for (var selectedScope : List.of("main", "test")) {
-                cache.put("source-classpath-" + selectedScope, propertyPaths(resolved, selectedScope + ".path."));
-                var roots = new LinkedHashSet<>(graph.transitiveSourceDirs(module.projectPath(), selectedScope.equals("test")));
-                roots.addAll(propertyPaths(resolved, selectedScope + ".source."));
-                cache.put("source-roots-" + selectedScope, Set.copyOf(roots));
-            }
-            // An incomplete result is useful now, but must not become a permanent disk cache.
-            if ("true".equals(resolved.getProperty("complete"))) {
-                storeCachedMavenDependencies(pomXml, mavenHome, cacheHome, cache, selector);
-            }
+            var cache = goalsFromProperties(resolved, graph, module);
+            if (hasClasspath(cache)) storeCachedMavenDependencies(pomXml, mavenHome, cacheHome, cache, selector);
             classpath = cache.get("source-classpath-" + scope);
             sourceRoots = cache.get("source-roots-" + scope);
         }
@@ -451,6 +312,102 @@ public final class MavenTooling {
         return new MavenDependencies(external, Set.copyOf(sources), sourceRoots);
     }
 
+    /** Resolve the whole reactor in one mvn run and populate every module's cache, so later module
+     * lookups are disk-cache hits instead of spawning one mvn per module. Modules are persisted
+     * incrementally as the Maven process resolves them. */
+    static void prefetchAllModuleDependencies(
+            Path pomXml, Path mavenHome, Map<String, String> envVars, ModuleGraph graph) {
+        var buildRoot = normalizePath(pomXml).getParent();
+        var cacheHome = cacheHome(envVars);
+        var started = System.nanoTime();
+        Path dir = null;
+        try {
+            dir = Files.createTempDirectory("jls-maven-prefetch");
+            var command = List.of(findMvnCommand(buildRoot, envVars), "--batch-mode",
+                    "-Dmaven.ext.class.path=" + dependencyExtension(),
+                    "-Djls.dependencies.dir=" + dir,
+                    REACTOR_GOAL);
+            var process = trackProcess(new ProcessBuilder(command).directory(buildRoot.toFile())
+                    .redirectError(ProcessBuilder.Redirect.INHERIT)
+                    .redirectOutput(ProcessBuilder.Redirect.DISCARD).start());
+            var byKey = new HashMap<String, ModuleGraph.ModuleInfo>();
+            for (var module : graph.modules().values()) {
+                byKey.put(module.coordinates().replace(':', '.'), module);
+            }
+            var stored = new HashSet<String>();
+            while (process.isAlive()) {
+                drainModuleFiles(dir, byKey, graph, pomXml, mavenHome, cacheHome, stored);
+                try { Thread.sleep(100); } catch (InterruptedException failure) {
+                    Thread.currentThread().interrupt();
+                    break;
+                }
+            }
+            try {
+                int exit = process.waitFor();
+                drainModuleFiles(dir, byKey, graph, pomXml, mavenHome, cacheHome, stored);
+                LOG.info("[maven] prefetch_all modules=" + stored.size() + " total=" + graph.modules().size()
+                        + " exit=" + exit + " ms=" + (System.nanoTime() - started) / 1_000_000);
+            } finally {
+                untrackProcess(process);
+            }
+        } catch (InterruptedException failure) {
+            Thread.currentThread().interrupt();
+            LOG.warning("[maven] prefetch_all interrupted");
+        } catch (IOException | RuntimeException failure) {
+            LOG.warning("[maven] prefetch_all_failed cause=" + failure.getMessage());
+        } finally {
+            if (dir != null) {
+                try (var walk = Files.walk(dir)) {
+                    walk.sorted(Comparator.reverseOrder()).forEach(MavenTooling::deleteIfExists);
+                } catch (IOException ignored) {}
+            }
+        }
+    }
+
+    private static void drainModuleFiles(Path dir, Map<String, ModuleGraph.ModuleInfo> byKey,
+            ModuleGraph graph, Path pomXml, Path mavenHome, Path cacheHome, Set<String> stored) {
+        var buildRoot = normalizePath(pomXml).getParent();
+        List<Path> files;
+        try (var stream = Files.list(dir)) { files = stream.toList(); }
+        catch (IOException failure) { return; }
+        for (var file : files) {
+            var name = file.getFileName().toString();
+            if (!name.endsWith(".properties")) continue;
+            var key = name.substring(0, name.length() - ".properties".length());
+            var module = byKey.get(key);
+            if (module == null) { deleteIfExists(file); continue; }
+            var selector = moduleSelector(buildRoot, module);
+            if (!stored.add(selector)) { deleteIfExists(file); continue; }
+            var properties = new Properties();
+            try (var input = Files.newInputStream(file)) { properties.load(input); }
+            catch (IOException failure) { continue; } // torn write; retry next poll
+            deleteIfExists(file);
+            var goals = goalsFromProperties(properties, graph, module);
+            if (!hasClasspath(goals)) continue;
+            storeCachedMavenDependencies(pomXml, mavenHome, cacheHome, goals, selector);
+        }
+    }
+
+    /** Turn an extension dump's main/test path+source properties into per-scope cache goals. */
+    private static Map<String, Set<Path>> goalsFromProperties(
+            Properties properties, ModuleGraph graph, ModuleGraph.ModuleInfo module) {
+        var goals = new LinkedHashMap<String, Set<Path>>();
+        for (var scope : List.of("main", "test")) {
+            var classpath = propertyPaths(properties, scope + ".path.");
+            var sources = propertyPaths(properties, scope + ".source.");
+            var roots = new LinkedHashSet<>(graph.transitiveSourceDirs(module.projectPath(), scope.equals("test")));
+            roots.addAll(sources);
+            goals.put("source-classpath-" + scope, classpath);
+            goals.put("source-roots-" + scope, Set.copyOf(roots));
+        }
+        return goals;
+    }
+
+    private static boolean hasClasspath(Map<String, Set<Path>> goals) {
+        return !goals.get("source-classpath-main").isEmpty()
+                || !goals.get("source-classpath-test").isEmpty();
+    }
+
     private static Properties resolveSourceDependencies(
             Path buildRoot, Map<String, String> envVars, ModuleGraph.ModuleInfo module, String selector) {
         var result = new Properties();
@@ -461,7 +418,7 @@ public final class MavenTooling {
                     "-Dmaven.ext.class.path=" + dependencyExtension(),
                     "-Djls.dependencies.output=" + output,
                     "-Djls.dependencies.project=" + module.coordinates(),
-                    "-pl", selector, "-am", EFFECTIVE_POM);
+                    "-pl", selector, "-am", REACTOR_GOAL);
             var started = System.nanoTime();
             var process = trackProcess(new ProcessBuilder(command).directory(buildRoot.toFile())
                     .redirectError(ProcessBuilder.Redirect.INHERIT)
@@ -532,6 +489,10 @@ public final class MavenTooling {
         return Set.copyOf(result);
     }
 
+    static boolean hasValidMavenCache(Path workspaceRoot, Map<String, String> envVars) {
+        return readValidatedCache(normalizePath(workspaceRoot), cacheHome(envVars), null) != null;
+    }
+
     private static ModuleGraph loadCachedMavenModel(
             Path pomXml, Path mavenHome, Path cacheHome) {
         var workspaceRoot = normalizePath(pomXml).getParent();
@@ -589,7 +550,7 @@ public final class MavenTooling {
         writeCache(cacheFile, workspaceRoot, true, new MavenCache(CACHE_VERSION, poms, modules, goals));
     }
 
-    static void storeCachedMavenDependencies(
+    static synchronized void storeCachedMavenDependencies(
             Path pomXml,
             Path mavenHome,
             Path cacheHome,
@@ -714,73 +675,6 @@ public final class MavenTooling {
 
     private static PomStamp stampIfExists(Path path) {
         return Files.exists(path) ? stampExistingFile(path) : null;
-    }
-
-    private static List<String> parseCompilerArgs(Element project) {
-        var release = nestedText(project, "properties", "maven.compiler.release");
-        if (isConcrete(release)) return List.of("--release", release);
-        var pluginRelease = compilerPluginRelease(project);
-        if (isConcrete(pluginRelease)) return List.of("--release", pluginRelease);
-        var source = nestedText(project, "properties", "maven.compiler.source");
-        var target = nestedText(project, "properties", "maven.compiler.target");
-        if (isConcrete(source) && isConcrete(target)) return sourceTargetArgs(source, target);
-        return compilerPluginSourceTarget(project);
-    }
-
-    private static String compilerPluginRelease(Element project) {
-        var plugin = compilerPlugin(project);
-        return plugin == null ? null : nestedText(plugin, "configuration", "release");
-    }
-
-    private static List<String> compilerPluginSourceTarget(Element project) {
-        var plugin = compilerPlugin(project);
-        if (plugin == null) return List.of();
-        var source = nestedText(plugin, "configuration", "source");
-        var target = nestedText(plugin, "configuration", "target");
-        return !isConcrete(source) || !isConcrete(target)
-                ? List.of() : sourceTargetArgs(source, target);
-    }
-
-    private static Element compilerPlugin(Element project) {
-        var plugins = project.getElementsByTagNameNS("*", "plugin");
-        for (int i = 0; i < plugins.getLength(); i++) {
-            if (!(plugins.item(i) instanceof Element element)) continue;
-            if ("maven-compiler-plugin".equals(textOf(element, "artifactId"))) return element;
-        }
-        return null;
-    }
-
-    private static List<String> sourceTargetArgs(String source, String target) {
-        return List.of("-source", source, "-target", target);
-    }
-
-    private static Path mvnEffectivePom(Path pomXml, Map<String, String> envVars) {
-        try {
-            var output = Files.createTempFile("jls-effective-pom", ".xml");
-            var command = new ArrayList<>(List.of(
-                findMvnCommand(normalizePath(pomXml).getParent(), envVars),
-                "--batch-mode", EFFECTIVE_POM,
-                "-Dverbose",
-                "-Doutput=" + output.toAbsolutePath()));
-            var workingDir = normalizePath(pomXml).getParent().toFile();
-            LOG.fine("[maven-exec] command=" + String.join(" ", command) + " reason=effective_pom workingDir=" + workingDir);
-            var processStarted = Instant.now();
-            var process = trackProcess(new ProcessBuilder()
-                    .command(command).directory(workingDir)
-                    .redirectError(ProcessBuilder.Redirect.INHERIT)
-                    .redirectOutput(ProcessBuilder.Redirect.DISCARD).start());
-            int result;
-            try { result = process.waitFor(); } finally { untrackProcess(process); }
-            LOG.info("[maven-exec] reason=effective_pom exit=" + result + " took="
-                    + Duration.between(processStarted, Instant.now()).toMillis() + "ms");
-            if (result != 0 || !Files.exists(output)) {
-                LOG.warning(String.format("[perf] infer_config_maven_effective_pom source=fresh exit=%d", result));
-                return NOT_FOUND;
-            }
-            return output;
-        } catch (InterruptedException | IOException e) {
-            throw new RuntimeException(e);
-        }
     }
 
     // =========================================================================
@@ -1021,14 +915,7 @@ public final class MavenTooling {
         return null;
     }
 
-    // Shared XML helpers (used by both module graph and compiler args)
-    private static String textOf(Element parent, String localName) {
-        var child = firstChild(parent, localName);
-        if (child == null) return null;
-        var text = child.getTextContent();
-        return text == null || text.isBlank() ? null : text.trim();
-    }
-
+    // Shared XML helpers (used by build-root detection)
     private static Element firstChild(Element parent, String localName) {
         if (parent == null) return null;
         var children = parent.getChildNodes();
@@ -1048,9 +935,5 @@ public final class MavenTooling {
 
     private static String elementName(Element element) {
         return element.getLocalName() == null ? element.getNodeName() : element.getLocalName();
-    }
-
-    private static String nestedText(Element parent, String childName, String grandchildName) {
-        return textOf(firstChild(parent, childName), grandchildName);
     }
 }

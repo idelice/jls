@@ -223,6 +223,7 @@ class JavaLanguageServer extends LanguageServer {
         var token = progress.begin("Configure javac", "Reading build metadata");
         try {
             var infer = new InferConfig(workspaceRoot, settings.externalDependencies());
+            var dependencyCacheWarm = infer.hasWarmDependencyCache();
             moduleGraph = infer.moduleGraph();
             moduleRegistry.inferredConfig = infer;
             var explicit = !settings.classPath().isEmpty();
@@ -231,6 +232,10 @@ class JavaLanguageServer extends LanguageServer {
             moduleRegistry.moduleScopedGradle = !explicit && !moduleGraph.modules().isEmpty()
                     && infer.buildSystem() == InferConfig.BuildSystem.GRADLE;
             var scoped = moduleRegistry.moduleScopedMaven || moduleRegistry.moduleScopedGradle;
+            if (moduleRegistry.moduleScopedMaven && moduleGraph.modules().size() > 1) {
+                if (dependencyCacheWarm) LOG.info("[maven] eager_prefetch skip reason=cache_warm");
+                else startEagerMavenPrefetch(infer);
+            }
             var roots = new LinkedHashSet<Path>();
             for (var module : moduleGraph.modules().values()) roots.addAll(module.sourceDirs());
             if (!roots.isEmpty()) FileStore.setWorkspaceRoots(roots);
@@ -244,6 +249,21 @@ class JavaLanguageServer extends LanguageServer {
         } finally {
             progress.end(token, "Configured javac");
         }
+    }
+
+    /** Resolve the whole Maven reactor in the background so the first reference doesn't stall on a
+     * per-module mvn spawn. Falls back to lazy per-module resolution until it completes. */
+    private void startEagerMavenPrefetch(InferConfig infer) {
+        var token = progress.begin("Maven", "Resolving modules in background");
+        Thread.ofPlatform().daemon().name("jls-maven-prefetch").start(() -> {
+            try {
+                infer.prefetchAllModuleDependencies();
+            } catch (RuntimeException failure) {
+                LOG.warning("[maven] eager_prefetch_failed cause=" + failure.getMessage());
+            } finally {
+                progress.end(token, "Modules resolved");
+            }
+        });
     }
 
     private InferConfig.CompilerArgs selectCompilerArgs(List<String> userExtraArgs, InferConfig infer) {

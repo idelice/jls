@@ -4,7 +4,6 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.Executors;
 import java.util.logging.Logger;
 import javax.tools.JavaFileObject;
 import javax.tools.StandardLocation;
@@ -13,8 +12,6 @@ import org.javacs.index.WorkspaceTypeIndex;
 /** Resolves build metadata and owns one analysis environment per module/source scope. */
 final class ModuleCompilerRegistry implements AutoCloseable {
     private static final Logger LOG = Logger.getLogger("main");
-    /** Maven spawns one process per module; keep the fan-out bounded on shared machines. */
-    private static final int MAX_RESOLVER_THREADS = 4;
     private final JavaLanguageServer server;
     final Map<String, ModuleCompiler> moduleCompilers = new ConcurrentHashMap<>();
     private final Map<String, GradleTooling.ResolvedModule> gradleDependencies = new HashMap<>();
@@ -159,44 +156,7 @@ final class ModuleCompilerRegistry implements AutoCloseable {
         if (!moduleScopedGradle && !moduleScopedMaven) return;
         var selected = new LinkedHashMap<String, Path>();
         for (var file : files) selected.putIfAbsent(moduleCompilerKey(file), file);
-        prefetchMavenMetadata(selected.values());
         selected.values().forEach(this::compilerFor);
-    }
-
-    /**
-     * Warm the Maven metadata cache for every module a scan will touch. Each module needs one Maven
-     * process, so they run concurrently; {@link #compilerFor} then reads the cache on the LSP thread.
-     */
-    private void prefetchMavenMetadata(Collection<Path> files) {
-        if (!moduleScopedMaven || inferredConfig == null) return;
-        var pending = new LinkedHashMap<String, ModuleGraph.ModuleInfo>();
-        for (var file : files) {
-            if (moduleCompilers.containsKey(moduleCompilerKey(file))) continue;
-            // One resolution covers both scopes of a module, so key by module rather than by scope.
-            server.moduleGraph.moduleForFile(file)
-                    .ifPresent(module -> pending.putIfAbsent(module.projectPath(), module));
-        }
-        if (pending.size() < 2) return;
-        var started = System.nanoTime();
-        var token = server.progress.begin("Resolving modules", pending.size() + " modules");
-        // Daemon threads so a hung resolver can never keep the server alive; close() awaits the work.
-        try (var pool = Executors.newFixedThreadPool(Math.min(MAX_RESOLVER_THREADS, pending.size()),
-                Thread.ofPlatform().daemon().name("jls-module-resolver-", 0).factory())) {
-            for (var module : pending.values()) {
-                pool.execute(() -> {
-                    try {
-                        inferredConfig.mavenModuleDependencies(module, false);
-                    } catch (RuntimeException failure) {
-                        LOG.warning("[module] prefetch_failed id=" + module.projectPath()
-                                + " cause=" + failure.getMessage());
-                    }
-                });
-            }
-        } finally {
-            server.progress.end(token, "Modules resolved");
-            LOG.info("[module] prefetch modules=" + pending.size()
-                    + " ms=" + (System.nanoTime() - started) / 1_000_000);
-        }
     }
 
     WorkspaceTypeIndex typeIndexFor(Path file) {

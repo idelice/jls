@@ -200,6 +200,15 @@ class InferConfig {
                 Set.copyOf(classpath), Set.copyOf(sources), resolved.sourceRoots());
     }
 
+    void prefetchAllModuleDependencies() {
+        MavenTooling.prefetchAllModuleDependencies(
+                buildRoot().resolve("pom.xml"), mavenHome, envVars, moduleGraph());
+    }
+
+    boolean hasWarmDependencyCache() {
+        return MavenTooling.hasValidMavenCache(buildRoot(), envVars);
+    }
+
     /**
      * Walk up from workspaceRoot to find the actual build root.
      */
