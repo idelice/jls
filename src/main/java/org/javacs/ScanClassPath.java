@@ -2,21 +2,22 @@ package org.javacs;
 
 import java.io.File;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.net.MalformedURLException;
 import java.net.URI;
+import java.net.URISyntaxException;
 import java.net.URL;
-import java.net.URLClassLoader;
-import java.nio.file.FileSystems;
-import java.nio.file.Files;
-import java.nio.file.Path;
+import java.nio.file.*;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.EnumSet;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.jar.JarFile;
 import java.util.logging.Logger;
-import org.javacs.guava.ClassPath;
 
 public class ScanClassPath {
     private static final Map<Path, Set<String>> JDK_TOP_LEVEL_CLASSES_CACHE = new ConcurrentHashMap<>();
@@ -178,19 +179,68 @@ public class ScanClassPath {
 
     private static Set<String> scanEntry(Path entry) {
         var classes = new HashSet<String>();
-        try (var classLoader = new URLClassLoader(new URL[] {toUrl(entry)}, null)) {
-            for (var c : ClassPath.from(classLoader).getTopLevelClasses()) classes.add(c.getName());
-        } catch (IOException e) {
-            throw new RuntimeException(e);
-        }
+        scan(entry, classes, new HashSet<>());
         return Set.copyOf(classes);
     }
 
-    private static URL toUrl(Path p) {
+    private static void scan(Path path, Set<String> classes, Set<Path> seen) {
         try {
-            return p.toUri().toURL();
-        } catch (MalformedURLException e) {
-            throw new RuntimeException(e);
+            if (!Files.exists(path) || !seen.add(path.toRealPath())) return;
+            if (Files.isDirectory(path)) {
+                Files.walkFileTree(path, EnumSet.of(FileVisitOption.FOLLOW_LINKS), Integer.MAX_VALUE, new SimpleFileVisitor<Path>() {
+                    @Override
+                    public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) {
+                        if (!attrs.isDirectory()) addClass(classes, path.relativize(file).toString().replace(File.separatorChar, '/'));
+                        return FileVisitResult.CONTINUE;
+                    }
+
+                    @Override
+                    public FileVisitResult visitFileFailed(Path file, IOException e) {
+                        if (!(e instanceof FileSystemLoopException)) addClass(classes, path.relativize(file).toString().replace(File.separatorChar, '/'));
+                        return FileVisitResult.CONTINUE;
+                    }
+
+                    @Override
+                    public FileVisitResult postVisitDirectory(Path dir, IOException e) {
+                        return FileVisitResult.CONTINUE;
+                    }
+                });
+                return;
+            }
+            JarFile jar;
+            try {
+                jar = new JarFile(path.toFile());
+            } catch (IOException e) {
+                return;
+            }
+            try (jar) {
+                var manifest = jar.getManifest();
+                var classPath = manifest == null ? null : manifest.getMainAttributes().getValue("Class-Path");
+                for (var s : classPath == null ? new String[0] : classPath.split(" ")) {
+                    if (s.isEmpty()) continue;
+                    try {
+                        var url = new URL(path.toUri().toURL(), s);
+                        if (!url.getProtocol().equals("file")) continue;
+                        try {
+                            scan(Path.of(url.toURI()), classes, seen);
+                        } catch (URISyntaxException e) {
+                            scan(Path.of(url.getPath()), classes, seen);
+                        }
+                    } catch (MalformedURLException e) {
+                        // skip
+                    }
+                }
+                jar.stream().filter(e -> !e.isDirectory()).forEach(e -> addClass(classes, e.getName()));
+            }
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    private static void addClass(Set<String> classes, String resource) {
+        if (resource.endsWith(".class")) {
+            var name = resource.substring(0, resource.length() - ".class".length()).replace('/', '.');
+            if (name.indexOf('$') == -1) classes.add(name);
         }
     }
 

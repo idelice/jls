@@ -1,28 +1,13 @@
 package org.javacs;
 
 import com.sun.source.doctree.*;
-import java.io.IOException;
-import java.io.StringReader;
-import java.io.StringWriter;
 import java.nio.CharBuffer;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.function.Function;
 import java.util.logging.Logger;
-import java.util.regex.Pattern;
-import javax.xml.parsers.DocumentBuilderFactory;
-import javax.xml.parsers.ParserConfigurationException;
-import javax.xml.transform.OutputKeys;
-import javax.xml.transform.TransformerException;
-import javax.xml.transform.TransformerFactory;
-import javax.xml.transform.dom.DOMSource;
-import javax.xml.transform.stream.StreamResult;
 import org.javacs.lsp.MarkupContent;
 import org.javacs.lsp.MarkupKind;
-import org.w3c.dom.Document;
-import org.xml.sax.InputSource;
-import org.xml.sax.SAXException;
 
 public class MarkdownHelper {
 
@@ -131,44 +116,6 @@ public class MarkdownHelper {
         return replaceTags(trimmed);
     }
 
-    private static Document parse(String html) {
-        try {
-            var xml = "<wrapper>" + html + "</wrapper>";
-            var factory = DocumentBuilderFactory.newInstance();
-            factory.setNamespaceAware(false);
-            var builder = factory.newDocumentBuilder();
-            return builder.parse(new InputSource(new StringReader(xml)));
-        } catch (ParserConfigurationException | SAXException | IOException e) {
-            throw new RuntimeException(e);
-        }
-    }
-
-    private static void replaceNodes(Document doc, String tagName, Function<String, String> replace) {
-        var nodes = doc.getElementsByTagName(tagName);
-        while (nodes.getLength() > 0) {
-            var node = nodes.item(0);
-            var parent = node.getParentNode();
-            var text = replace.apply(node.getTextContent().trim());
-            var replacement = doc.createTextNode(text);
-            parent.replaceChild(replacement, node);
-            nodes = doc.getElementsByTagName(tagName);
-        }
-    }
-
-    private static String print(Document doc) {
-        try {
-            var tf = TransformerFactory.newInstance();
-            var transformer = tf.newTransformer();
-            transformer.setOutputProperty(OutputKeys.OMIT_XML_DECLARATION, "yes");
-            var writer = new StringWriter();
-            transformer.transform(new DOMSource(doc), new StreamResult(writer));
-            var wrapped = writer.getBuffer().toString();
-            return wrapped.substring("<wrapper>".length(), wrapped.length() - "</wrapper>".length());
-        } catch (TransformerException e) {
-            throw new RuntimeException(e);
-        }
-    }
-
     private static void check(CharBuffer in, char expected) {
         var head = in.get();
         if (head != expected) {
@@ -248,46 +195,6 @@ public class MarkdownHelper {
         var out = new StringBuilder();
         parse(CharBuffer.wrap(in), out);
         return out.toString();
-    }
-
-    private static String htmlToMarkdown(String html) {
-        html = replaceTags(html);
-
-        var doc = parse(html);
-
-        replaceNodes(doc, "i", contents -> String.format("*%s*", contents));
-        replaceNodes(doc, "b", contents -> String.format("**%s**", contents));
-        replaceNodes(doc, "pre", contents -> String.format("`%s`", contents));
-        replaceNodes(doc, "code", contents -> String.format("`%s`", contents));
-        replaceNodes(doc, "a", contents -> contents);
-
-        return print(doc);
-    }
-
-    private static final Pattern HTML_TAG = Pattern.compile("<(\\w+)[^>]*>");
-
-    private static boolean isHtml(String text) {
-        var tags = HTML_TAG.matcher(text);
-        while (tags.find()) {
-            var tag = tags.group(1);
-            var close = String.format("</%s>", tag);
-            var findClose = text.indexOf(close, tags.end());
-            if (findClose != -1) return true;
-        }
-        return false;
-    }
-
-    /** If `commentText` looks like HTML, convert it to markdown */
-    public static String asMarkdown(String commentText) {
-        if (isHtml(commentText)) {
-            try {
-                commentText = htmlToMarkdown(commentText);
-            } catch (RuntimeException e) {
-                LOG.warning("Failed to parse Javadoc HTML, falling back to plain text: " + e.getMessage());
-            }
-        }
-        commentText = replaceTags(commentText);
-        return commentText;
     }
 
     private static void renderTree(DocTree tree, StringBuilder out, ArrayDeque<String> openTags) {

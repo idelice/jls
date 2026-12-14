@@ -91,8 +91,12 @@ public class HoverProvider {
             sb.append(tp).append("> ");
         }
 
-        sb.append(ElementSignatureHelper.simpleTypeName(method.getReturnType())).append(" ");
-        sb.append(method.getSimpleName());
+        if (method.getKind() == ElementKind.CONSTRUCTOR) {
+            sb.append(method.getEnclosingElement().getSimpleName());
+        } else {
+            sb.append(ElementSignatureHelper.simpleTypeName(method.getReturnType())).append(" ");
+            sb.append(method.getSimpleName());
+        }
 
         byte[] bytes = null;
         if (ElementSignatureHelper.hasSyntheticNames(method.getParameters())) {
@@ -131,9 +135,11 @@ public class HoverProvider {
     }
 
     private String getDocComment(Element element, CompileTask task) {
-        var elements = task.elements;
-        var doc = elements.getDocComment(element);
-        if (doc != null && !doc.isEmpty()) return MarkdownHelper.asMarkdown(doc.trim());
+        var doc = DocTrees.instance(task.task).getDocCommentTree(element);
+        if (doc != null) {
+            var markdown = MarkdownHelper.asMarkdown(doc);
+            if (!markdown.isBlank()) return markdown;
+        }
 
         if (element instanceof ExecutableElement method) {
             return methodDocFromSource(method, task);
