@@ -493,19 +493,6 @@ public class WorkspaceTypeIndex {
         return Optional.empty();
     }
 
-    public static List<String> staticImportOwnerTypes(String memberName, CompilationUnitTree root) {
-        if (memberName == null || memberName.isBlank() || root == null) {
-            return List.of();
-        }
-        var owners = new ObjectLinkedOpenHashSet<String>();
-        for (var importTree : root.getImports()) {
-            if (!importTree.isStatic()) continue;
-            var imported = importTree.getQualifiedIdentifier().toString();
-            staticImportOwnerType(imported, memberName).ifPresent(owners::add);
-        }
-        return List.copyOf(owners);
-    }
-
     /**
      * Resolve a source-facing type name against the published workspace snapshot only.
      *
@@ -592,10 +579,6 @@ public class WorkspaceTypeIndex {
             return Optional.empty();
         }
         return TypeNames.resolveSimpleName(raw, root, typesByQualifiedName::containsKey);
-    }
-
-    public Optional<IndexedType> resolveType(String typeName, CompilationUnitTree root) {
-        return resolveTypeName(typeName, root).flatMap(this::typeInfo);
     }
 
     private static Optional<String> staticImportOwnerType(String imported, String memberName) {

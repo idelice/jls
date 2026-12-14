@@ -498,23 +498,6 @@ public class FileStore {
         }
     }
 
-    static InputStream inputStream(Path file) {
-        if (activeDocuments.containsKey(file)) {
-            var string = activeDocuments.get(file).content;
-            var bytes = string.getBytes();
-            return new ByteArrayInputStream(bytes);
-        }
-        try {
-            return Files.newInputStream(file);
-        } catch (NoSuchFileException e) {
-            LOG.warning(e.getMessage());
-            byte[] bs = {};
-            return new ByteArrayInputStream(bs);
-        } catch (IOException e) {
-            throw new RuntimeException(e);
-        }
-    }
-
     static BufferedReader bufferedReader(Path file) {
         if (activeDocuments.containsKey(file)) {
             var string = activeDocuments.get(file).content;

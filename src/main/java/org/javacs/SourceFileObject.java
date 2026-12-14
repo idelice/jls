@@ -100,10 +100,4 @@ public class SourceFileObject extends SimpleJavaFileObject {
         return version;
     }
 
-    Instant contentModified() {
-        if (contents == null) {
-            return null;
-        }
-        return modified;
-    }
 }

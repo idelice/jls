@@ -38,21 +38,6 @@ public final class TypeNames {
         return raw.replace('$', '.').trim();
     }
 
-    /** Canonicalize primitive and boxed names to the boxed java.lang form used by symbol matching. */
-    public static String canonicalBoxed(String typeName) {
-        return switch (normalize(typeName)) {
-            case "byte", "java.lang.Byte" -> "java.lang.Byte";
-            case "short", "java.lang.Short" -> "java.lang.Short";
-            case "int", "java.lang.Integer" -> "java.lang.Integer";
-            case "long", "java.lang.Long" -> "java.lang.Long";
-            case "float", "java.lang.Float" -> "java.lang.Float";
-            case "double", "java.lang.Double" -> "java.lang.Double";
-            case "boolean", "java.lang.Boolean" -> "java.lang.Boolean";
-            case "char", "java.lang.Character" -> "java.lang.Character";
-            default -> normalize(typeName);
-        };
-    }
-
     /** Return the simple name portion of a qualified type or member owner. */
     public static String simpleName(String qualifiedType) {
         var normalized = normalize(qualifiedType);

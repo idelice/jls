@@ -26,13 +26,6 @@ class EditHelper {
         this.task = task;
     }
 
-    TextEdit removeTree(CompilationUnitTree root, Tree remove) {
-        var pos = Trees.instance(task).getSourcePositions();
-        var start = pos.getStartPosition(root, remove);
-        var end = pos.getEndPosition(root, remove);
-        return new TextEdit(LspPosition.range(root, start, end), "");
-    }
-
     static String printMethod(ExecutableElement method, ExecutableType parameterizedType, MethodTree source) {
         var buf = new StringBuilder();
         // TODO leading \n is extra, but needed for indent replaceAll trick

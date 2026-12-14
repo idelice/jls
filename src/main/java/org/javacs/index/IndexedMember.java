@@ -265,16 +265,6 @@ public final class IndexedMember {
                 declarationOwnerType, targetDeclarationKey, constantValue);
     }
 
-    public IndexedMember withDeclaredTypes(String newDeclaredReturnType, String[] newDeclaredParameterTypes) {
-        return new IndexedMember(
-                ownerType, name, kind, isStatic, isPrivate, isProtected, isPublic, isAbstract,
-                priority, detail, returnType, newDeclaredReturnType,
-                parameterNames, erasedParameterTypes, newDeclaredParameterTypes,
-                canonicalKey, logicalKey, backingFieldName, synthetic,
-                origin, provenance, modifiers, sourceUri, declarationRange,
-                declarationOwnerType, targetDeclarationKey, constantValue);
-    }
-
     public IndexedMember withConstantValue(String newConstantValue) {
         return new IndexedMember(
                 ownerType, name, kind, isStatic, isPrivate, isProtected, isPublic, isAbstract,

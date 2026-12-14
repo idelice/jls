@@ -122,10 +122,6 @@ class JavaCompilerService implements CompilerProvider, AutoCloseable {
         return new CompileTask(batch.task, batch.trees, batch.elements, batch.types, batch.roots, batch.diagnostics, batch::close);
     }
 
-    boolean hasWarmContext() {
-        return compiler.isWarm();
-    }
-
     @Override
     public ParseTask parse(Path file) {
         var parser = Parser.parseJavaFileObject(new SourceFileObject(file));

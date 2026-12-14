@@ -145,11 +145,6 @@ class Cache<K, V> {
         return value.value;
     }
 
-    void evictAll() {
-        cache.invalidateAll();
-        keysByFile.clear();
-    }
-
     int size() {
         cache.cleanUp();
         return Math.toIntExact(cache.estimatedSize());
