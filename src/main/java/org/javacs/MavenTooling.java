@@ -6,15 +6,17 @@ import com.google.gson.JsonParseException;
 import java.io.File;
 import java.io.IOException;
 import java.io.Reader;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
-import java.nio.file.FileVisitResult;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.nio.file.SimpleFileVisitor;
-import java.nio.file.attribute.BasicFileAttributes;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.PosixFilePermission;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.*;
 import java.util.logging.Logger;
+import java.util.zip.CRC32;
 import javax.xml.parsers.DocumentBuilderFactory;
 import org.w3c.dom.Document;
 import org.w3c.dom.Element;
@@ -24,7 +26,7 @@ import org.w3c.dom.NodeList;
 public final class MavenTooling {
     private static final Logger LOG = Logger.getLogger("main");
     private static final Gson GSON = new GsonBuilder().disableHtmlEscaping().create();
-    private static final int CACHE_VERSION = 10;
+    private static final int CACHE_VERSION = 11;
     private static final String GRAPH_FILE = "graph.properties";
     private static final String STAMP_FILE = "stamp.json";
 
@@ -75,7 +77,6 @@ public final class MavenTooling {
         var started = System.nanoTime();
         var startedMs = System.currentTimeMillis();
         try {
-            var stamps = stampWorkspacePoms(buildRoot, mavenHome);
             if (Files.exists(dir)) {
                 try (var walk = Files.walk(dir)) {
                     walk.sorted(Comparator.reverseOrder()).forEach(MavenTooling::deleteIfExists);
@@ -105,7 +106,20 @@ public final class MavenTooling {
                     LOG.info("[maven] run graph_ms=" + graphMs + " modules=" + modules + " total_ms="
                             + (System.nanoTime() - started) / 1_000_000 + " exit=" + done.exitValue());
                     if (done.exitValue() == 0) {
-                        Files.writeString(dir.resolve(STAMP_FILE), GSON.toJson(new MavenCache(CACHE_VERSION, stamps)));
+                        var poms = new ArrayList<Path>();
+                        var graphProperties = new Properties();
+                        try (var input = Files.newInputStream(graph)) { graphProperties.load(input); }
+                        for (var name : graphProperties.stringPropertyNames()) {
+                            if (name.startsWith("jls.pom.")) poms.add(Path.of(graphProperties.getProperty(name)));
+                        }
+                        // A pom edited after Maven read it would make this cache stale.
+                        var graphTime = Files.getLastModifiedTime(graph);
+                        var edited = false;
+                        for (var pom : poms) edited |= Files.getLastModifiedTime(pom).compareTo(graphTime) > 0;
+                        if (!edited) {
+                            var stamps = stampPoms(poms, mavenHome);
+                            Files.writeString(dir.resolve(STAMP_FILE), GSON.toJson(new MavenCache(CACHE_VERSION, stamps)));
+                        }
                     }
                 } catch (IOException | RuntimeException failure) {
                     LOG.warning("[maven] run_finish_failed cause=" + failure.getMessage());
@@ -318,7 +332,7 @@ public final class MavenTooling {
         try (var resource = MavenTooling.class.getResourceAsStream("/org/javacs/maven/jls-maven-extension.jar")) {
             if (resource == null) throw new IOException("Missing Maven dependency extension");
             var jar = Files.createTempFile("jls-maven-extension", ".jar");
-            Files.copy(resource, jar, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            Files.copy(resource, jar, StandardCopyOption.REPLACE_EXISTING);
             jar.toFile().deleteOnExit();
             dependencyExtension = jar;
             return jar;
@@ -362,27 +376,21 @@ public final class MavenTooling {
         return cacheHome.resolve("jls").resolve(name + "-" + shortHash(workspaceRoot.toString()));
     }
 
-    private static List<PomStamp> stampWorkspacePoms(Path workspaceRoot, Path mavenHome) {
-        var files = new ArrayList<>(workspacePomFiles(workspaceRoot));
+    private static List<PomStamp> stampPoms(List<Path> poms, Path mavenHome) {
         var settings = normalizePath(mavenHome.resolve("settings.xml"));
         var stamps = new ArrayList<PomStamp>();
-        for (var file : files) stamps.add(stampExistingFile(file));
+        for (var file : poms) stamps.add(stampExistingFile(file));
         if (Files.exists(settings)) stamps.add(stampExistingFile(settings));
         else stamps.add(new PomStamp(settings.toString(), -1, 0));
         stamps.sort(Comparator.comparing(PomStamp::path));
         return List.copyOf(stamps);
     }
 
-    private static boolean isGeneratedPom(Path pom) {
-        var name = pom.getFileName().toString();
-        return name.equals("flattened-pom.xml") || name.equals(".flattened-pom.xml");
-    }
-
     private static PomStamp stampExistingFile(Path path) {
         try {
             var normalized = normalizePath(path);
             var bytes = Files.readAllBytes(normalized);
-            var crc = new java.util.zip.CRC32();
+            var crc = new CRC32();
             crc.update(bytes);
             return new PomStamp(normalized.toString(), bytes.length, crc.getValue());
         } catch (IOException e) {
@@ -521,10 +529,10 @@ public final class MavenTooling {
             if (declared == null || declared.isEmpty()) return false; // nothing to validate → wrapper usable
             var jar = dir.resolve(".mvn").resolve("wrapper").resolve("maven-wrapper.jar");
             if (!Files.isRegularFile(jar)) return true; // sum declared but jar missing → mvnw will fail
-            var sha = java.security.MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(jar));
-            var actual = java.util.HexFormat.of().formatHex(sha);
+            var sha = MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(jar));
+            var actual = HexFormat.of().formatHex(sha);
             return !actual.equalsIgnoreCase(declared);
-        } catch (IOException | java.security.NoSuchAlgorithmException e) {
+        } catch (IOException | NoSuchAlgorithmException e) {
             return false; // on error, let mvnw try rather than suppress it
         }
     }
@@ -553,7 +561,7 @@ public final class MavenTooling {
     }
 
     private static String shortHash(String value) {
-        return UUID.nameUUIDFromBytes(value.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+        return UUID.nameUUIDFromBytes(value.getBytes(StandardCharsets.UTF_8))
                 .toString().replace("-", "").substring(0, 8);
     }
 
@@ -566,40 +574,6 @@ public final class MavenTooling {
         } catch (Exception e) {
             LOG.fine(String.format("Failed to parse Maven XML %s: %s", xmlFile, e.getMessage()));
             return null;
-        }
-    }
-
-    private static List<Path> workspacePomFiles(Path workspaceRoot) {
-        var result = new ArrayList<Path>();
-        try {
-            Files.walkFileTree(workspaceRoot, new SimpleFileVisitor<>() {
-                @Override
-                public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) {
-                    var name = dir.getFileName();
-                    if (name != null && !dir.equals(workspaceRoot)
-                            && (name.toString().equals("target") || name.toString().equals("build"))) {
-                        return FileVisitResult.SKIP_SUBTREE;
-                    }
-                    return FileVisitResult.CONTINUE;
-                }
-
-                @Override
-                public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) {
-                    if (file.getFileName().toString().equals("pom.xml") && !isGeneratedPom(file)) {
-                        result.add(normalizePath(file));
-                    }
-                    return FileVisitResult.CONTINUE;
-                }
-
-                @Override
-                public FileVisitResult visitFileFailed(Path file, IOException exc) {
-                    return FileVisitResult.CONTINUE;
-                }
-            });
-            result.sort(Comparator.naturalOrder());
-            return List.copyOf(result);
-        } catch (IOException e) {
-            throw new RuntimeException(e);
         }
     }
 

@@ -14,7 +14,10 @@ package org.javacs;
 import com.sun.source.tree.*;
 import com.sun.source.util.*;
 import com.sun.tools.javac.api.*;
+import com.sun.tools.javac.code.Flags;
+import com.sun.tools.javac.code.Kinds;
 import com.sun.tools.javac.code.Preview;
+import com.sun.tools.javac.code.Type;
 import com.sun.tools.javac.code.Types;
 import com.sun.tools.javac.comp.*;
 import com.sun.tools.javac.main.Arguments;
@@ -23,10 +26,12 @@ import com.sun.tools.javac.main.Option;
 import com.sun.tools.javac.main.JavaCompiler;
 import com.sun.tools.javac.model.JavacElements;
 import com.sun.tools.javac.platform.PlatformDescription;
+import com.sun.tools.javac.tree.JCTree;
 import com.sun.tools.javac.tree.JCTree.JCClassDecl;
 import com.sun.tools.javac.util.*;
 import java.io.IOException;
 import java.lang.reflect.Method;
+import java.net.URI;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -35,6 +40,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Predicate;
 import java.util.logging.Logger;
 import javax.tools.*;
 
@@ -177,7 +183,7 @@ final class ReusableCompiler {
         private final class ReusableArguments extends Arguments {
             ReusableArguments(Context context) { super(context); }
 
-            @Override public boolean handleReleaseOptions(java.util.function.Predicate<Iterable<String>> additionalOptions) {
+            @Override public boolean handleReleaseOptions(Predicate<Iterable<String>> additionalOptions) {
                 var baseFiles = get(JavaFileManager.class);
                 if (releasePlatform == null) {
                     if (!super.handleReleaseOptions(additionalOptions)) return false;
@@ -231,7 +237,7 @@ final class ReusableCompiler {
             return true;
         }
 
-        private static Path filePath(java.net.URI uri) {
+        private static Path filePath(URI uri) {
             if (!"file".equalsIgnoreCase(uri.getScheme())) return null;
             var path = Path.of(uri).toAbsolutePath().normalize();
             // javac can canonicalize implicit sources while editor events retain symlink aliases.
@@ -249,7 +255,7 @@ final class ReusableCompiler {
             polluted |= files != null && files.hasLocation(StandardLocation.PATCH_MODULE_PATH);
             new TreeScanner<Void, Void>() {
                 @Override public Void scan(Tree tree, Void unused) {
-                    if (tree instanceof com.sun.tools.javac.tree.JCTree.LetExpr expression) {
+                    if (tree instanceof JCTree.LetExpr expression) {
                         scan(expression.defs, unused);
                         return scan(expression.expr, unused);
                     }
@@ -261,11 +267,11 @@ final class ReusableCompiler {
                     var symbol = ((JCClassDecl) tree).sym;
                     if (symbol != null) {
                         polluted |= symbol.flatName().toString().startsWith("java.");
-                        if (symbol.type instanceof com.sun.tools.javac.code.Type.ClassType type
+                        if (symbol.type instanceof Type.ClassType type
                                 && type.supertype_field != null) {
                             var parent = type.supertype_field.tsym;
                             polluted |= parent != null && parent.flatName().toString().startsWith("java.")
-                                    && parent.kind != com.sun.tools.javac.code.Kinds.Kind.TYP;
+                                    && parent.kind != Kinds.Kind.TYP;
                         }
                     }
                     return super.visitClass(tree, unused);
@@ -283,6 +289,13 @@ final class ReusableCompiler {
             drop(JavacElements.class);
             drop(PlatformDescription.class);
             Log.instance(this).clear();
+            // Implicitly entered classes stay UNATTRIBUTED and newRound() drops their envs. Clear the flag,
+            // or a later round attributing a subclass attributes them without an env and throws.
+            for (var env : Enter.instance(this).getEnvs()) {
+                if (env.enclClass != null && env.enclClass.sym != null) {
+                    env.enclClass.sym.flags_field &= ~Flags.UNATTRIBUTED;
+                }
+            }
             Enter.instance(this).newRound();
             ((ReusableJavaCompiler) JavaCompiler.instance(this)).newRound();
             Types.instance(this).newRound();

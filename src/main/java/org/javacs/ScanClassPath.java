@@ -20,8 +20,7 @@ import org.javacs.guava.ClassPath;
 
 public class ScanClassPath {
     private static final Map<Path, Set<String>> JDK_TOP_LEVEL_CLASSES_CACHE = new ConcurrentHashMap<>();
-    private static final Map<Set<Path>, Set<String>> CLASS_PATH_TOP_LEVEL_CLASSES_CACHE =
-            new ConcurrentHashMap<>();
+    private static final Map<Path, Set<String>> CLASS_PATH_TOP_LEVEL_CLASSES_CACHE = new ConcurrentHashMap<>();
 
     // TODO delete this and implement findPublicTypeDeclarationInJdk some other way
     /** All exported modules that are present in JDK 10 or 11 */
@@ -162,39 +161,33 @@ public class ScanClassPath {
     }
 
     public static Set<String> classPathTopLevelClasses(Set<Path> classPath) {
-        var key = Set.copyOf(classPath);
-        var cached = CLASS_PATH_TOP_LEVEL_CLASSES_CACHE.get(key);
-        if (cached != null) {
-            CacheAudit.hit("scan_classpath.classpath_top_level");
-            return cached;
-        }
-        CacheAudit.miss("scan_classpath.classpath_top_level");
-        LOG.info(String.format("Searching for top-level classes in %d classpath locations", classPath.size()));
+        // Cached per jar: modules share most jars, so each is scanned once and its names are shared.
         var started = Instant.now();
+        var classes = new HashSet<String>();
+        var scanned = 0;
+        for (var entry : classPath) {
+            var cached = CLASS_PATH_TOP_LEVEL_CLASSES_CACHE.get(entry);
+            if (cached == null) {
+                cached = scanEntry(entry);
+                CLASS_PATH_TOP_LEVEL_CLASSES_CACHE.put(entry, cached);
+                scanned++;
+            }
+            classes.addAll(cached);
+        }
+        LOG.info(String.format(
+                "[perf] classpath_scan locations=%d scanned=%d classes=%d took=%dms",
+                classPath.size(), scanned, classes.size(), Duration.between(started, Instant.now()).toMillis()));
+        return Set.copyOf(classes);
+    }
 
-        var urls = classPath.stream().map(ScanClassPath::toUrl).toArray(URL[]::new);
-        var classLoader = new URLClassLoader(urls, null);
-        ClassPath scanner;
-        try {
-            scanner = ClassPath.from(classLoader);
+    private static Set<String> scanEntry(Path entry) {
+        var classes = new HashSet<String>();
+        try (var classLoader = new URLClassLoader(new URL[] {toUrl(entry)}, null)) {
+            for (var c : ClassPath.from(classLoader).getTopLevelClasses()) classes.add(c.getName());
         } catch (IOException e) {
             throw new RuntimeException(e);
         }
-        var classes = new HashSet<String>();
-        for (var c : scanner.getTopLevelClasses()) {
-            classes.add(c.getName());
-        }
-
-        LOG.info(
-                String.format(
-                        "[perf] classpath_scan locations=%d classes=%d took=%dms",
-                        classPath.size(), classes.size(), Duration.between(started, Instant.now()).toMillis()));
-
-        var immutable = Set.copyOf(classes);
-        CLASS_PATH_TOP_LEVEL_CLASSES_CACHE.put(key, immutable);
-        CacheAudit.load("scan_classpath.classpath_top_level");
-        CacheAudit.store("scan_classpath.classpath_top_level");
-        return immutable;
+        return Set.copyOf(classes);
     }
 
     private static URL toUrl(Path p) {

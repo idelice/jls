@@ -5,10 +5,12 @@ import com.sun.source.util.*;
 import com.sun.tools.javac.tree.JCTree;
 import java.io.File;
 import java.io.IOException;
+import java.net.URI;
 import java.nio.file.Path;
 import java.util.*;
 import java.util.logging.Logger;
 import java.util.stream.Collectors;
+import javax.lang.model.element.Element;
 import javax.lang.model.util.*;
 import javax.tools.*;
 
@@ -33,7 +35,7 @@ public final class CompileBatch implements AutoCloseable {
         elements = task.getElements();
         types = task.getTypes();
         var started = System.nanoTime();
-        var parsed = new HashSet<java.net.URI>();
+        var parsed = new HashSet<URI>();
         var injector = new LombokStubInjector(borrow.task.getContext());
         task.addTaskListener(new TaskListener() {
             @Override public void finished(TaskEvent event) {
@@ -58,10 +60,9 @@ public final class CompileBatch implements AutoCloseable {
     }
 
     private void analyze() throws IOException {
-        var requested = new ArrayList<javax.lang.model.element.Element>();
+        var requested = new ArrayList<Element>();
         try {
-            // Symbols are null until enter(). Only the requested classes are attributed; sources javac
-            // loads implicitly are entered but not attributed.
+            // Symbols are null until enter(). Implicitly loaded sources are entered but not attributed.
             borrow.task.enter();
             for (var root : roots) {
                 for (var decl : root.getTypeDecls()) {

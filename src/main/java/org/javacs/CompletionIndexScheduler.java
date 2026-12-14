@@ -36,6 +36,8 @@ final class CompletionIndexScheduler {
     private State state = State.EMPTY;
     /** The module/source-set scope the index covers, or is being built for. */
     private String scope = "";
+    /** The file whose module defines {@link #scope}; may differ from the active editor file. */
+    private Path scopeFile;
     /** Files edited since the last index update, waiting for a build to finish or a merge to run. */
     private final Set<Path> queued = new LinkedHashSet<>();
     private ScheduledFuture<?> pending;
@@ -45,6 +47,13 @@ final class CompletionIndexScheduler {
      * publish an index resolved against a closed one.
      */
     private long epoch;
+    /** Index of a scope the user left, kept so switching back skips a full rebuild. */
+    private record Saved(WorkspaceTypeIndex index, TokenIndex tokens, long revision) {}
+    private static final int SAVED_SCOPES = 2;
+    private final LinkedHashMap<String, Saved> saved = new LinkedHashMap<>();
+    /** Scope of the published index, and the content revision its build started from. */
+    private String liveScope = "";
+    private long liveRevision;
 
     CompletionIndexScheduler(JavaLanguageServer server) {
         this.server = server;
@@ -69,8 +78,31 @@ final class CompletionIndexScheduler {
                 if (wanted.equals(scope)) return;
                 cancelPending();
             }
+            var restored = saved.remove(wanted);
+            if (restored != null) {
+                cancelPending();
+                // A merge still running for the previous scope must not publish over the restored index.
+                epoch++;
+                saveLive();
+                server.publishCompletionSnapshot(restored.index(), server.completionIndexVersion.incrementAndGet());
+                server.tokenIndex().replaceWith(restored.tokens());
+                state = State.READY;
+                scope = wanted;
+                scopeFile = file;
+                liveScope = wanted;
+                liveRevision = restored.revision();
+                LOG.info("[index] restored scope=" + wanted);
+                // Files edited while another scope was active; merge() skips those outside this scope.
+                queued.addAll(JavaLanguageServer.filterJavaFiles(FileStore.changedSince(restored.revision())));
+                if (!queued.isEmpty()) {
+                    pending = server.completionIndexExecutor.schedule(
+                            this::merge, MERGE_DEBOUNCE_MS, TimeUnit.MILLISECONDS);
+                }
+                return;
+            }
             state = State.BUILDING;
             scope = wanted;
+            scopeFile = file;
             var startedEpoch = epoch;
             pending = server.completionIndexExecutor.schedule(
                     () -> build(wanted, startedEpoch), 0, TimeUnit.MILLISECONDS);
@@ -102,11 +134,29 @@ final class CompletionIndexScheduler {
             cancelPending();
             state = State.EMPTY;
             scope = "";
+            scopeFile = null;
             queued.clear();
             epoch++;
+            saved.clear();
+            liveScope = "";
             server.tokenIndex().clear();
         }
         server.publishCompletionSnapshot(WorkspaceTypeIndex.EMPTY, 0);
+    }
+
+    /** Moves the published index into {@link #saved}; the caller publishes a replacement. */
+    private void saveLive() {
+        if (liveScope.isEmpty()) return;
+        var runtime = Runtime.getRuntime();
+        var heapPressure = runtime.totalMemory() - runtime.freeMemory() > runtime.maxMemory() * 3 / 4;
+        if (heapPressure) {
+            saved.clear();
+            return;
+        }
+        var tokens = new TokenIndex();
+        tokens.replaceWith(server.tokenIndex());
+        saved.put(liveScope, new Saved(server.completionSnapshotRef.get().workspaceIndex(), tokens, liveRevision));
+        while (saved.size() > SAVED_SCOPES) saved.remove(saved.keySet().iterator().next());
     }
 
     /** Wait briefly for an in-flight build, so a small project answers on the first request. */
@@ -157,10 +207,11 @@ final class CompletionIndexScheduler {
         Path moduleFile;
         synchronized (server) {
             if (state != State.BUILDING || !wanted.equals(scope) || epoch != startedEpoch) return;
-            moduleFile = server.activeModuleFile;
+            moduleFile = scopeFile;
             files = scopeSources(moduleFile);
         }
         var started = Instant.now();
+        var startRevision = FileStore.contentRevision();
         var token = server.progress.begin("Index", "Indexing " + files.size() + " files");
         try {
             var compiler = moduleFile == null ? server.compiler : server.compilerFor(moduleFile);
@@ -186,8 +237,11 @@ final class CompletionIndexScheduler {
                     LOG.info("[index] build discarded scope=" + wanted + " current_scope=" + scope);
                     return;
                 }
+                if (!liveScope.equals(wanted)) saveLive();
                 server.publishCompletionSnapshot(index, server.completionIndexVersion.incrementAndGet());
                 server.tokenIndex().replaceWith(tokens);
+                liveScope = wanted;
+                liveRevision = startRevision;
                 state = State.READY;
                 drained = List.copyOf(queued);
                 queued.clear();
@@ -216,7 +270,7 @@ final class CompletionIndexScheduler {
             if (state != State.READY) return;
             batch = List.copyOf(queued);
             queued.clear();
-            moduleFile = server.activeModuleFile;
+            moduleFile = scopeFile;
             startedEpoch = epoch;
         }
         if (batch.isEmpty()) return;
@@ -227,7 +281,9 @@ final class CompletionIndexScheduler {
             var parseTasks = new ArrayList<ParseTask>();
             var indexed = new ArrayList<Path>();
             var deleted = new ArrayList<Path>();
+            var inScope = new HashSet<>(scopeSources(moduleFile));
             for (var file : batch) {
+                if (FileStore.contains(file) && !inScope.contains(file)) continue;
                 if (!FileStore.contains(file)) deleted.add(file);
                 // A half-typed file would delete the declarations it still has; keep the old ones.
                 var parsed = compiler.parse(file);

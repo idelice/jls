@@ -2,12 +2,16 @@ package org.javacs.maven;
 
 import java.io.*;
 import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
 import java.util.*;
 import org.apache.maven.AbstractMavenLifecycleParticipant;
 import org.apache.maven.MavenExecutionException;
 import org.apache.maven.execution.MavenSession;
+import org.apache.maven.model.Plugin;
 import org.apache.maven.project.*;
+import org.codehaus.plexus.util.xml.Xpp3Dom;
 import org.eclipse.aether.RepositorySystem;
 import org.eclipse.aether.artifact.Artifact;
 import org.eclipse.aether.graph.*;
@@ -29,7 +33,7 @@ public final class SourceDependencies extends AbstractMavenLifecycleParticipant 
         List<MavenProject> order = new ArrayList<>(session.getAllProjects());
         String first = session.getUserProperties().getProperty("jls.dependencies.first");
         if (first != null) {
-            java.nio.file.Path path = java.nio.file.Paths.get(first);
+            Path path = Paths.get(first);
             MavenProject best = null;
             for (MavenProject project : order) {
                 if (project.getBasedir() == null || !path.startsWith(project.getBasedir().toPath())) continue;
@@ -59,6 +63,8 @@ public final class SourceDependencies extends AbstractMavenLifecycleParticipant 
     /** Writes the module graph: tree, source and output dirs, dependencies and compiler args. */
     private static void dumpGraphModel(MavenSession session, File graphFile) throws MavenExecutionException {
         Properties out = new Properties();
+        // Every pom Maven loaded, including parents outside the workspace; the server's cache stamps these.
+        Set<String> poms = new TreeSet<>();
         for (MavenProject project : session.getAllProjects()) {
             String k = project.getGroupId() + "." + project.getArtifactId() + "." + project.getVersion();
             out.setProperty(k + ".groupId", nz(project.getGroupId()));
@@ -87,7 +93,12 @@ public final class SourceDependencies extends AbstractMavenLifecycleParticipant 
             }
             List<String> args = compilerArgs(project);
             for (int ai = 0; ai < args.size(); ai++) out.setProperty(k + ".compilerArg." + ai, args.get(ai));
+            for (MavenProject p = project; p != null; p = p.getParent()) {
+                if (p.getFile() != null) poms.add(p.getFile().getAbsolutePath());
+            }
         }
+        int pi = 0;
+        for (String pom : poms) out.setProperty("jls.pom." + pi++, pom);
         store(out, graphFile);
     }
 
@@ -111,11 +122,11 @@ public final class SourceDependencies extends AbstractMavenLifecycleParticipant 
 
     private static String pluginValue(MavenProject project, String name) {
         if (project.getBuild() == null || project.getBuild().getPlugins() == null) return null;
-        for (org.apache.maven.model.Plugin p : project.getBuild().getPlugins()) {
+        for (Plugin p : project.getBuild().getPlugins()) {
             if ("maven-compiler-plugin".equals(p.getArtifactId())
-                    && p.getConfiguration() instanceof org.codehaus.plexus.util.xml.Xpp3Dom) {
-                org.codehaus.plexus.util.xml.Xpp3Dom dom = (org.codehaus.plexus.util.xml.Xpp3Dom) p.getConfiguration();
-                org.codehaus.plexus.util.xml.Xpp3Dom c = dom.getChild(name);
+                    && p.getConfiguration() instanceof Xpp3Dom) {
+                Xpp3Dom dom = (Xpp3Dom) p.getConfiguration();
+                Xpp3Dom c = dom.getChild(name);
                 if (c != null && c.getValue() != null) return c.getValue().trim();
             }
         }
