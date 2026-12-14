@@ -26,7 +26,7 @@ import org.w3c.dom.NodeList;
 public final class MavenTooling {
     private static final Logger LOG = Logger.getLogger("main");
     private static final Gson GSON = new GsonBuilder().disableHtmlEscaping().create();
-    private static final int CACHE_VERSION = 11;
+    private static final int CACHE_VERSION = 12;
     private static final String GRAPH_FILE = "graph.properties";
     private static final String STAMP_FILE = "stamp.json";
 
@@ -38,7 +38,8 @@ public final class MavenTooling {
 
     static final record PomStamp(String path, long size, long contentHash) {}
 
-    static final record MavenCache(int version, List<PomStamp> poms) {}
+    /** {@code complete} is false until the run exits normally; a later start resumes it. */
+    static final record MavenCache(int version, List<PomStamp> poms, boolean complete) {}
     static final record MavenDependencies(
             Set<Path> classpath, Set<Path> sources, Set<Path> sourceRoots) {}
 
@@ -63,21 +64,25 @@ public final class MavenTooling {
         var run = RUNS.get(buildRoot);
         if (run != null) return run;
         var dir = workspaceCacheDirectory(buildRoot, cacheHome(envVars));
-        if (cacheValid(readCacheFile(dir.resolve(STAMP_FILE))) && Files.exists(dir.resolve(GRAPH_FILE))) {
+        var stamp = readCacheFile(dir.resolve(STAMP_FILE));
+        var valid = cacheValid(stamp) && Files.exists(dir.resolve(GRAPH_FILE));
+        if (valid && stamp.complete()) {
             LOG.info("[maven] run cached=true");
             run = new Run(dir, null);
         } else {
-            run = new Run(dir, start(buildRoot, mavenHome, envVars, dir, first));
+            run = new Run(dir, start(buildRoot, mavenHome, envVars, dir, first, valid));
         }
         RUNS.put(buildRoot, run);
         return run;
     }
 
-    private static Process start(Path buildRoot, Path mavenHome, Map<String, String> envVars, Path dir, Path first) {
+    private static Process start(
+            Path buildRoot, Path mavenHome, Map<String, String> envVars, Path dir, Path first, boolean resume) {
         var started = System.nanoTime();
         var startedMs = System.currentTimeMillis();
         try {
-            if (Files.exists(dir)) {
+            if (resume) LOG.info("[maven] run resume=true");
+            else if (Files.exists(dir)) {
                 try (var walk = Files.walk(dir)) {
                     walk.sorted(Comparator.reverseOrder()).forEach(MavenTooling::deleteIfExists);
                 }
@@ -105,22 +110,7 @@ public final class MavenTooling {
                     }
                     LOG.info("[maven] run graph_ms=" + graphMs + " modules=" + modules + " total_ms="
                             + (System.nanoTime() - started) / 1_000_000 + " exit=" + done.exitValue());
-                    if (done.exitValue() == 0) {
-                        var poms = new ArrayList<Path>();
-                        var graphProperties = new Properties();
-                        try (var input = Files.newInputStream(graph)) { graphProperties.load(input); }
-                        for (var name : graphProperties.stringPropertyNames()) {
-                            if (name.startsWith("jls.pom.")) poms.add(Path.of(graphProperties.getProperty(name)));
-                        }
-                        // A pom edited after Maven read it would make this cache stale.
-                        var graphTime = Files.getLastModifiedTime(graph);
-                        var edited = false;
-                        for (var pom : poms) edited |= Files.getLastModifiedTime(pom).compareTo(graphTime) > 0;
-                        if (!edited) {
-                            var stamps = stampPoms(poms, mavenHome);
-                            Files.writeString(dir.resolve(STAMP_FILE), GSON.toJson(new MavenCache(CACHE_VERSION, stamps)));
-                        }
-                    }
+                    if (done.exitValue() == 0) writeStamp(dir, mavenHome, true);
                 } catch (IOException | RuntimeException failure) {
                     LOG.warning("[maven] run_finish_failed cause=" + failure.getMessage());
                 }
@@ -130,6 +120,23 @@ public final class MavenTooling {
             LOG.warning("[maven] run_failed cause=" + failure.getMessage());
             return null;
         }
+    }
+
+    /** Skipped when a pom was edited after Maven read it. */
+    private static void writeStamp(Path dir, Path mavenHome, boolean complete) throws IOException {
+        var graph = dir.resolve(GRAPH_FILE);
+        var graphProperties = new Properties();
+        try (var input = Files.newInputStream(graph)) { graphProperties.load(input); }
+        var poms = new ArrayList<Path>();
+        for (var name : graphProperties.stringPropertyNames()) {
+            if (name.startsWith("jls.pom.")) poms.add(Path.of(graphProperties.getProperty(name)));
+        }
+        var graphTime = Files.getLastModifiedTime(graph);
+        for (var pom : poms) {
+            if (Files.getLastModifiedTime(pom).compareTo(graphTime) > 0) return;
+        }
+        var stamp = GSON.toJson(new MavenCache(CACHE_VERSION, stampPoms(poms, mavenHome), complete));
+        Files.writeString(dir.resolve(STAMP_FILE), stamp);
     }
 
     /** Waits until the extension writes {@code name}; returns null if the process exits first. */
@@ -164,8 +171,18 @@ public final class MavenTooling {
             Path workspaceRoot, Path mavenHome, Map<String, String> envVars, Path first) {
         var buildRoot = normalizePath(workspaceRoot);
         if (!Files.exists(buildRoot.resolve("pom.xml"))) return ModuleGraph.EMPTY;
-        var properties = await(run(buildRoot, mavenHome, envVars, first), GRAPH_FILE);
-        return properties == null ? ModuleGraph.EMPTY : parseModuleGraphFromProperties(buildRoot, properties);
+        var run = run(buildRoot, mavenHome, envVars, first);
+        var properties = await(run, GRAPH_FILE);
+        if (properties == null) return ModuleGraph.EMPTY;
+        // Lets the next start resume this run if it is interrupted.
+        if (run.process() != null && run.process().isAlive()) {
+            try {
+                writeStamp(run.dir(), mavenHome, false);
+            } catch (IOException failure) {
+                LOG.warning("[maven] partial_stamp_failed cause=" + failure.getMessage());
+            }
+        }
+        return parseModuleGraphFromProperties(buildRoot, properties);
     }
 
     private static ModuleGraph parseModuleGraphFromProperties(Path buildRoot, Properties properties) {

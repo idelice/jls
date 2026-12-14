@@ -42,11 +42,14 @@ public final class SourceDependencies extends AbstractMavenLifecycleParticipant 
             if (best != null) { order.remove(best); order.add(0, best); }
         }
         for (MavenProject project : order) {
+            File dest = new File(dir, project.getGroupId() + "." + project.getArtifactId() + "." + project.getVersion() + ".properties");
+            // Left by an interrupted run.
+            if (dest.exists()) continue;
             Properties result = new Properties();
             result.setProperty("complete", "true");
             resolveScope(session, project, projects, false, result);
             resolveScope(session, project, projects, true, result);
-            store(result, new File(dir, project.getGroupId() + "." + project.getArtifactId() + "." + project.getVersion() + ".properties"));
+            store(result, dest);
         }
     }
 

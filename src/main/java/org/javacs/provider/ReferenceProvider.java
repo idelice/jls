@@ -318,7 +318,12 @@ public class ReferenceProvider {
         var groups = new LinkedHashMap<CompilerProvider, LinkedHashSet<Path>>();
         for (var candidate : files) {
             if (!candidateAllowed.test(declaration, candidate)) continue;
-            var candidateCompiler = compilerForFile.apply(candidate);
+            CompilerProvider candidateCompiler;
+            try {
+                candidateCompiler = compilerForFile.apply(candidate);
+            } catch (RuntimeException e) {
+                continue;
+            }
             groups.computeIfAbsent(candidateCompiler, __ -> new LinkedHashSet<>())
                     .add(candidate);
         }

@@ -13,6 +13,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
 import java.util.logging.Logger;
 import javax.tools.JavaFileObject;
 import org.javacs.action.CodeActionProvider;
@@ -666,12 +667,23 @@ class JavaLanguageServer extends LanguageServer {
         var line = position.position.line + 1;
         var column = position.position.character + 1;
         var token = progress.begin("Finding references", file.getFileName().toString());
+        // Modules Maven has not resolved yet compile without jars, which is slow and misses matches.
+        var ownModule = moduleRegistry.moduleCompilerKey(file);
+        var unresolved = new LinkedHashSet<String>();
+        Function<Path, CompilerProvider> candidateCompiler = candidate -> {
+            var key = moduleRegistry.moduleCompilerKey(candidate);
+            if (!key.equals(ownModule) && moduleRegistry.isProvisional(candidate)) {
+                unresolved.add(key);
+                throw new IllegalStateException("module not resolved yet: " + key);
+            }
+            return compilerFor(candidate);
+        };
         List<Location> found;
         try {
             var started = Instant.now();
             found =
                     new ReferenceProvider(
-                                    compilerFor(file), file, line, column, this::compilerFor,
+                                    compilerFor(file), file, line, column, candidateCompiler,
                                     this::canReferenceModule, moduleRegistry::batchResolveModulesForFiles,
                                     completionSnapshotRef.get().workspaceIndex(), tokenIndex())
                             .find();
@@ -680,6 +692,10 @@ class JavaLanguageServer extends LanguageServer {
                     Duration.between(started, Instant.now()).toMillis()));
         } finally {
             progress.end(token, null);
+        }
+        if (!unresolved.isEmpty()) {
+            notifyUser("references_partial", "References may be incomplete: " + unresolved.size()
+                    + " modules are still being resolved by Maven", MessageType.Warning);
         }
         if (found == ReferenceProvider.NOT_SUPPORTED) {
             return Optional.empty();

@@ -147,9 +147,7 @@ final class CompletionIndexScheduler {
     /** Moves the published index into {@link #saved}; the caller publishes a replacement. */
     private void saveLive() {
         if (liveScope.isEmpty()) return;
-        var runtime = Runtime.getRuntime();
-        var heapPressure = runtime.totalMemory() - runtime.freeMemory() > runtime.maxMemory() * 3 / 4;
-        if (heapPressure) {
+        if (ReusableCompiler.heapPressure()) {
             saved.clear();
             return;
         }

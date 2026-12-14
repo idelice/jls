@@ -30,6 +30,8 @@ import com.sun.tools.javac.tree.JCTree;
 import com.sun.tools.javac.tree.JCTree.JCClassDecl;
 import com.sun.tools.javac.util.*;
 import java.io.IOException;
+import java.lang.management.ManagementFactory;
+import java.lang.management.MemoryType;
 import java.lang.reflect.Method;
 import java.net.URI;
 import java.nio.file.Path;
@@ -51,7 +53,9 @@ final class ReusableCompiler {
     private static final Method CLEANUP = cleanupMethod();
     private static final AtomicLong IDS = new AtomicLong();
     private static final LinkedHashMap<ReusableCompiler, Boolean> IDLE = new LinkedHashMap<>();
-    private static final int MAX_IDLE_CONTEXTS = 8;
+    /** About one context per 128 MB of heap. */
+    private static final int MAX_IDLE_CONTEXTS =
+            Math.max(8, (int) (Runtime.getRuntime().maxMemory() / (128L << 20)));
     private ReusableContext context;
     private boolean checkedOut;
 
@@ -109,12 +113,25 @@ final class ReusableCompiler {
         synchronized (IDLE) {
             IDLE.remove(this);
             IDLE.put(this, Boolean.TRUE);
-            var runtime = Runtime.getRuntime();
-            boolean heapPressure = runtime.totalMemory() - runtime.freeMemory() > runtime.maxMemory() * 3 / 4;
-            while (IDLE.size() > MAX_IDLE_CONTEXTS || (heapPressure && !IDLE.isEmpty())) {
-                IDLE.firstEntry().getKey().discard(heapPressure ? "heap_pressure" : "idle_evicted");
-            }
+            while (IDLE.size() > MAX_IDLE_CONTEXTS) IDLE.firstEntry().getKey().discard("idle_evicted");
+            // Evict one: freed memory only shows after the next GC.
+            if (heapPressure() && IDLE.size() > 1) IDLE.firstEntry().getKey().discard("heap_pressure");
         }
+    }
+
+    /** Uses live data after the last GC; current usage also counts uncollected garbage. */
+    static boolean heapPressure() {
+        long used = 0;
+        var measured = false;
+        for (var pool : ManagementFactory.getMemoryPoolMXBeans()) {
+            var afterGc = pool.getType() == MemoryType.HEAP ? pool.getCollectionUsage() : null;
+            if (afterGc == null) continue;
+            used += afterGc.getUsed();
+            measured = true;
+        }
+        var runtime = Runtime.getRuntime();
+        if (!measured) used = runtime.totalMemory() - runtime.freeMemory();
+        return used > runtime.maxMemory() * 3 / 4;
     }
 
     private static Method cleanupMethod() {

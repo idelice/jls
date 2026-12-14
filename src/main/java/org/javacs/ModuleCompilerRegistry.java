@@ -115,6 +115,10 @@ final class ModuleCompilerRegistry implements AutoCloseable {
         }
     }
 
+    synchronized boolean isProvisional(Path file) {
+        return pending.containsKey(moduleCompilerKey(file));
+    }
+
     /** Drops provisional compilers whose Maven module file now exists and returns their keys. */
     synchronized Set<String> upgradePending() {
         var upgraded = new HashSet<String>();
