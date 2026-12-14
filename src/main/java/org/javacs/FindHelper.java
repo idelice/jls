@@ -30,7 +30,6 @@ import javax.lang.model.element.ExecutableElement;
 import javax.lang.model.element.Modifier;
 import javax.lang.model.element.TypeElement;
 import javax.lang.model.util.Elements;
-import org.javacs.CacheAudit;
 import org.javacs.lsp.Location;
 
 public class FindHelper {
@@ -243,14 +242,10 @@ public class FindHelper {
         if (!"jar".equals(uri.getScheme())) return uri;
         var cached = jarUriCache.get(uri);
         if (cached != null) {
-            CacheAudit.hit("jar_source.extract");
             return cached;
         }
-        CacheAudit.miss("jar_source.extract");
         var extracted = extractJarUri(uri);
         jarUriCache.put(uri, extracted);
-        CacheAudit.load("jar_source.extract");
-        CacheAudit.store("jar_source.extract");
         return extracted;
     }
 

@@ -50,10 +50,8 @@ public class Docs {
     private static Path srcZipVirtualPath(Path srcZipFile) {
         var cached = SRC_ZIP_VIRTUAL_PATH_CACHE.get(srcZipFile);
         if (cached != null) {
-            CacheAudit.hit("docs.src_zip_virtual_path");
             return cached;
         }
-        CacheAudit.miss("docs.src_zip_virtual_path");
         Path virtualPath;
         try {
             var fs = FileSystems.newFileSystem(srcZipFile, Docs.class.getClassLoader());
@@ -63,8 +61,6 @@ public class Docs {
             virtualPath = NOT_FOUND;
         }
         SRC_ZIP_VIRTUAL_PATH_CACHE.put(srcZipFile, virtualPath);
-        CacheAudit.load("docs.src_zip_virtual_path");
-        CacheAudit.store("docs.src_zip_virtual_path");
         return virtualPath;
     }
 
@@ -72,10 +68,8 @@ public class Docs {
         var javaHome = JavaHomeHelper.javaHome();
         var cached = SRC_ZIP_CACHE.get(javaHome);
         if (cached != null) {
-            CacheAudit.hit("docs.find_src_zip");
             return cached;
         }
-        CacheAudit.miss("docs.find_src_zip");
         String[] locations = {
             "lib/src.zip", "src.zip", "libexec/openjdk.jdk/Contents/Home/lib/src.zip"
         };
@@ -84,15 +78,11 @@ public class Docs {
             if (Files.exists(abs)) {
                 LOG.info("Found " + abs);
                 SRC_ZIP_CACHE.put(javaHome, abs);
-                CacheAudit.load("docs.find_src_zip");
-                CacheAudit.store("docs.find_src_zip");
                 return abs;
             }
         }
         LOG.warning("Couldn't find src.zip in " + javaHome);
         SRC_ZIP_CACHE.put(javaHome, NOT_FOUND);
-        CacheAudit.load("docs.find_src_zip");
-        CacheAudit.store("docs.find_src_zip");
         return NOT_FOUND;
     }
 

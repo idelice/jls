@@ -121,10 +121,8 @@ public class ScanClassPath {
         var javaHome = JavaHomeHelper.javaHome();
         var cached = JDK_TOP_LEVEL_CLASSES_CACHE.get(javaHome);
         if (cached != null) {
-            CacheAudit.hit("scan_classpath.jdk_top_level");
             return cached;
         }
-        CacheAudit.miss("scan_classpath.jdk_top_level");
         LOG.info("Searching for top-level classes in the JDK");
         var started = Instant.now();
 
@@ -155,8 +153,6 @@ public class ScanClassPath {
 
         var immutable = Set.copyOf(classes);
         JDK_TOP_LEVEL_CLASSES_CACHE.put(javaHome, immutable);
-        CacheAudit.load("scan_classpath.jdk_top_level");
-        CacheAudit.store("scan_classpath.jdk_top_level");
         return immutable;
     }
 

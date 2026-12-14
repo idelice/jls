@@ -389,7 +389,6 @@ class JavaLanguageServer extends LanguageServer {
         moduleRegistry.close();
         if (compiler != null) compiler.close();
         MavenTooling.destroyAllProcesses();
-        CacheAudit.logSummary(LOG);
     }
 
     public JavaLanguageServer(LanguageClient client) {

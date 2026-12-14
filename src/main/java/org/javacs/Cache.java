@@ -7,7 +7,6 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Supplier;
 import java.util.logging.Logger;
 
@@ -103,16 +102,13 @@ class Cache<K, V> {
         var key = new Key<K>(file, k);
         var value = cache.getIfPresent(key);
         if (value == null) {
-            CacheAudit.miss(name);
             return true;
         }
         var currentHash = FileStore.contentHash(file);
         if (value.contentHash != currentHash) {
             invalidateFile(file);
-            CacheAudit.miss(name);
             return true;
         }
-        CacheAudit.hit(name);
         return false;
     }
 
@@ -121,8 +117,6 @@ class Cache<K, V> {
         var value = new Value<>(v, FileStore.contentHash(file));
         cache.put(key, value);
         indexKey(key);
-        CacheAudit.load(name);
-        CacheAudit.store(name);
     }
 
     V getOrLoad(Path file, K k, Supplier<? extends V> loader) {
@@ -131,22 +125,12 @@ class Cache<K, V> {
             var contentHash = FileStore.contentHash(file);
             var cached = cache.getIfPresent(key);
             if (cached != null && cached.contentHash == contentHash) {
-                CacheAudit.hit(name);
                 return cached.value;
             }
             if (cached != null) invalidateFile(file);
-            CacheAudit.miss(name);
 
-            var computed = new AtomicBoolean();
-            cached = cache.get(key, __ -> {
-                computed.set(true);
-                return new Value<>(loader.get(), contentHash);
-            });
+            cached = cache.get(key, __ -> new Value<>(loader.get(), contentHash));
             indexKey(key);
-            if (computed.get()) {
-                CacheAudit.load(name);
-                CacheAudit.store(name);
-            }
             if (cached.contentHash == FileStore.contentHash(file)) return cached.value;
             invalidateFile(file);
         }
