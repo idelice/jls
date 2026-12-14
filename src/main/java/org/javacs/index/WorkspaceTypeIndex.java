@@ -2,7 +2,10 @@ package org.javacs.index;
 
 import com.sun.source.tree.ClassTree;
 import com.sun.source.tree.CompilationUnitTree;
+import com.sun.source.tree.IdentifierTree;
 import com.sun.source.tree.LiteralTree;
+import com.sun.source.tree.MemberReferenceTree;
+import com.sun.source.tree.MemberSelectTree;
 import com.sun.source.tree.MethodTree;
 import com.sun.source.tree.Tree;
 import com.sun.source.tree.VariableTree;
@@ -30,6 +33,8 @@ import java.util.Set;
 import javax.lang.model.element.Modifier;
 import com.sun.tools.javac.code.Flags;
 import com.sun.tools.javac.tree.JCTree.JCVariableDecl;
+import com.sun.tools.javac.tree.JCTree.JCClassDecl;
+import com.sun.tools.javac.tree.JCTree.JCMethodDecl;
 import org.javacs.LombokAnnotations;
 import org.javacs.LombokStubInjector;
 import org.javacs.ParseTask;
@@ -644,7 +649,7 @@ public class WorkspaceTypeIndex {
         // Supertype resolution is deferred to a post-pass using collected import/package data.
         var allQualifiedNames = new ObjectOpenHashSet<String>();
         var typeSources = new Object2ObjectOpenHashMap<String, Path>();
-        var typeSourceUris = new Object2ObjectOpenHashMap<String, java.net.URI>();
+        var typeSourceUris = new Object2ObjectOpenHashMap<String, URI>();
         var typeKinds = new Object2ObjectOpenHashMap<String, Integer>();
         var annotationTypes = new ObjectOpenHashSet<String>();
         var typeModifiers = new Object2ObjectOpenHashMap<String, Set<Modifier>>();
@@ -687,19 +692,19 @@ public class WorkspaceTypeIndex {
             // Extract types, members, raw supertypes — all in one scan
             new TreeScanner<Void, Void>() {
                 @Override
-                public Void visitIdentifier(com.sun.source.tree.IdentifierTree node, Void p) {
+                public Void visitIdentifier(IdentifierTree node, Void p) {
                     addToken(fileTokens, node.getName());
                     return super.visitIdentifier(node, p);
                 }
 
                 @Override
-                public Void visitMemberSelect(com.sun.source.tree.MemberSelectTree node, Void p) {
+                public Void visitMemberSelect(MemberSelectTree node, Void p) {
                     addToken(fileTokens, node.getIdentifier());
                     return super.visitMemberSelect(node, p);
                 }
 
                 @Override
-                public Void visitMemberReference(com.sun.source.tree.MemberReferenceTree node, Void p) {
+                public Void visitMemberReference(MemberReferenceTree node, Void p) {
                     addToken(fileTokens, node.getName());
                     return super.visitMemberReference(node, p);
                 }
@@ -1065,7 +1070,7 @@ public class WorkspaceTypeIndex {
 
         var canonicalKey = IndexedMember.canonicalKey(
                 ownerQualifiedName, kind, name, erasedParamTypes);
-        var generated = method instanceof com.sun.tools.javac.tree.JCTree.JCMethodDecl jcMethod
+        var generated = method instanceof JCMethodDecl jcMethod
                 && (jcMethod.mods.flags & Flags.GENERATED_MEMBER) != 0;
         // A generated factory/toBuilder on the outer class returns the (generated) builder type;
         // qualify its simple name to the nested type so completion chains resolve. Detected
@@ -1150,7 +1155,7 @@ public class WorkspaceTypeIndex {
         if (returnTypeSimpleName == null || returnTypeSimpleName.indexOf('.') >= 0) return false;
         for (var member : declaration.getMembers()) {
             if (member instanceof ClassTree nested
-                    && nested instanceof com.sun.tools.javac.tree.JCTree.JCClassDecl jc
+                    && nested instanceof JCClassDecl jc
                     && (jc.mods.flags & Flags.GENERATED_MEMBER) != 0
                     && nested.getSimpleName().contentEquals(returnTypeSimpleName)) {
                 return true;
@@ -1197,7 +1202,7 @@ public class WorkspaceTypeIndex {
         var name = variable.getName() == null ? null : variable.getName().toString();
         if (name == null || name.isBlank()) return;
 
-        var generated = variable instanceof com.sun.tools.javac.tree.JCTree.JCVariableDecl jcVariable
+        var generated = variable instanceof JCVariableDecl jcVariable
                 && (jcVariable.mods.flags & Flags.GENERATED_MEMBER) != 0;
         // Lombok's builder stores values in private generated fields. They are implementation
         // details and must not leak into completion/member lookup.
@@ -1359,7 +1364,7 @@ public class WorkspaceTypeIndex {
     }
 
     private static boolean isGeneratedClass(ClassTree tree) {
-        return tree instanceof com.sun.tools.javac.tree.JCTree.JCClassDecl classDecl
+        return tree instanceof JCClassDecl classDecl
                 && (classDecl.mods.flags & Flags.GENERATED_MEMBER) != 0;
     }
 

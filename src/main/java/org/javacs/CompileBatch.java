@@ -2,6 +2,7 @@ package org.javacs;
 
 import com.sun.source.tree.CompilationUnitTree;
 import com.sun.source.util.*;
+import com.sun.tools.javac.tree.JCTree;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Path;
@@ -15,7 +16,6 @@ import javax.tools.*;
 public final class CompileBatch implements AutoCloseable {
     private static final Logger LOG = Logger.getLogger("main");
     private final ReusableCompiler.Borrow borrow;
-    private final SourceFileManager fileManager;
     final JavacTask task;
     final Trees trees;
     final Elements elements;
@@ -23,55 +23,56 @@ public final class CompileBatch implements AutoCloseable {
     final List<CompilationUnitTree> roots = new ArrayList<>();
     final List<Diagnostic<? extends JavaFileObject>> diagnostics = new ArrayList<>();
 
-    CompileBatch(JavaCompilerService parent, Collection<? extends JavaFileObject> files, boolean bounded) {
+    CompileBatch(JavaCompilerService parent, Collection<? extends JavaFileObject> files) {
         if (files.isEmpty()) throw new IllegalArgumentException("No source files to analyze");
         parent.prepareFileManager();
-        fileManager = parent.fileManager;
-        // Bounded stays active for the whole CompileTask lifetime (javac completes symbols lazily,
-        // including during a provider's later getTypeMirror), and is cleared in close().
-        fileManager.setBounded(bounded);
-        boolean ok = false;
-        try {
-            borrow = parent.compiler.borrow(parent.fileManager, diagnostics::add,
-                    options(parent.classPath, parent.addExports, parent.extraArgs), files);
-            task = borrow.task;
-            trees = Trees.instance(task);
-            elements = task.getElements();
-            types = task.getTypes();
-            var started = System.nanoTime();
-            var parsed = new HashSet<java.net.URI>();
-            var injector = new LombokStubInjector(borrow.task.getContext());
-            task.addTaskListener(new TaskListener() {
-                @Override public void finished(TaskEvent event) {
-                    var unit = event.getCompilationUnit();
-                    if (event.getKind() == TaskEvent.Kind.PARSE && unit != null
-                            && parsed.add(unit.getSourceFile().toUri())) injector.inject(unit);
-                }
-            });
-            try {
-                task.parse().forEach(roots::add);
-                analyze();
-            } catch (IOException | RuntimeException | Error failure) {
-                borrow.invalidate();
-                borrow.close();
-                if (failure instanceof RuntimeException runtime) throw runtime;
-                if (failure instanceof Error error) throw error;
-                throw new RuntimeException(failure);
+        borrow = parent.compiler.borrow(parent.fileManager, diagnostics::add,
+                options(parent.classPath, parent.addExports, parent.extraArgs), files);
+        task = borrow.task;
+        trees = Trees.instance(task);
+        elements = task.getElements();
+        types = task.getTypes();
+        var started = System.nanoTime();
+        var parsed = new HashSet<java.net.URI>();
+        var injector = new LombokStubInjector(borrow.task.getContext());
+        task.addTaskListener(new TaskListener() {
+            @Override public void finished(TaskEvent event) {
+                var unit = event.getCompilationUnit();
+                if (event.getKind() == TaskEvent.Kind.PARSE && unit != null
+                        && parsed.add(unit.getSourceFile().toUri())) injector.inject(unit);
             }
-            LOG.info("[analysis] context=" + borrow.id() + " reused=" + borrow.reused
-                    + " proc=none requested=" + files.size() + " parsed=" + parsed.size()
-                    + " diagnostics=" + diagnostics.size() + " ms=" + (System.nanoTime() - started) / 1_000_000);
-            ok = true;
-        } finally {
-            // On a thrown compile the task is already closed above; clear bounded now. On success,
-            // close() clears it after the provider finishes reading types.
-            if (!ok) fileManager.setBounded(false);
+        });
+        try {
+            task.parse().forEach(roots::add);
+            analyze();
+        } catch (IOException | RuntimeException | Error failure) {
+            borrow.invalidate();
+            borrow.close();
+            if (failure instanceof RuntimeException runtime) throw runtime;
+            if (failure instanceof Error error) throw error;
+            throw new RuntimeException(failure);
         }
+        LOG.info("[analysis] context=" + borrow.id() + " reused=" + borrow.reused
+                + " proc=none requested=" + files.size() + " parsed=" + parsed.size()
+                + " diagnostics=" + diagnostics.size() + " ms=" + (System.nanoTime() - started) / 1_000_000);
     }
 
     private void analyze() throws IOException {
+        var requested = new ArrayList<javax.lang.model.element.Element>();
         try {
-            task.analyze();
+            // Symbols are null until enter(). Only the requested classes are attributed; sources javac
+            // loads implicitly are entered but not attributed.
+            borrow.task.enter();
+            for (var root : roots) {
+                for (var decl : root.getTypeDecls()) {
+                    if (decl instanceof JCTree.JCClassDecl cls && cls.sym != null) requested.add(cls.sym);
+                }
+                if (root.getSourceFile().getName().endsWith("package-info.java")
+                        && ((JCTree.JCCompilationUnit) root).packge != null) {
+                    requested.add(((JCTree.JCCompilationUnit) root).packge);
+                }
+            }
+            borrow.task.analyze(requested);
         } catch (RuntimeException | AssertionError failure) {
             // Retain partial trees for navigation, but never reuse an internally failed context.
             borrow.invalidate();
@@ -80,7 +81,6 @@ public final class CompileBatch implements AutoCloseable {
     }
 
     @Override public void close() {
-        fileManager.setBounded(false);
         borrow.close();
     }
 

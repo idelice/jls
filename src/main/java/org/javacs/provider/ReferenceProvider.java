@@ -168,11 +168,7 @@ public class ReferenceProvider {
         LOG.fine(String.format("[ref] type_scan owner=%s candidates=%d",
                 className, files.length));
         if (files.length == 0) return List.of();
-        var declaration = compiler.findTypeDeclaration(className);
-        var declarationSources = declaration.equals(CompilerProvider.NOT_FOUND)
-                ? Set.<Path>of()
-                : Set.of(declaration);
-        return findReferences(files, declaration, simpleName, declarationSources);
+        return findReferences(files, compiler.findTypeDeclaration(className), simpleName);
     }
 
     private List<Location> findAnnotationElementReferences(String className, Path declaration) {
@@ -185,10 +181,7 @@ public class ReferenceProvider {
         if (declaration != null && !declaration.equals(CompilerProvider.NOT_FOUND)) {
             candidates.add(declaration);
         }
-        return findReferences(candidates.toArray(Path[]::new), declaration, null,
-                declaration == null || declaration.equals(CompilerProvider.NOT_FOUND)
-                        ? Set.of()
-                        : Set.of(declaration));
+        return findReferences(candidates.toArray(Path[]::new), declaration, null);
     }
 
     private List<Location> findMemberReferences(
@@ -197,13 +190,6 @@ public class ReferenceProvider {
         var files = compiler.findMemberReferences(classNames, Set.of(memberName), postings);
         LOG.fine(String.format("[ref] member_scan owner=%s name=%s candidates=%d",
                 classNames, memberName, files.length));
-        // Resolve the declaring type(s) to source files so bounded candidate compiles can enter
-        // them without parsing the whole module closure.
-        var declarationSources = new LinkedHashSet<Path>();
-        for (var className : classNames) {
-            var declarationFile = compiler.findTypeDeclaration(className);
-            if (!declarationFile.equals(CompilerProvider.NOT_FOUND)) declarationSources.add(declarationFile);
-        }
         if (packagePrivate && declaration != null) {
             var declarationPackage = FileStore.packageName(declaration);
             files = Arrays.stream(files)
@@ -223,10 +209,10 @@ public class ReferenceProvider {
         if (files.length == 0) return List.of();
         // Constructor bodies contain the only trace of this(...)/super(...), which the token never
         // mentions, so they must not be pruned.
-        return findReferences(files, declaration, constructor ? null : memberName, declarationSources);
+        return findReferences(files, declaration, constructor ? null : memberName);
     }
 
-    private List<Location> findReferences(Path[] files, Path declaration, String token, Set<Path> declarationSources) {
+    private List<Location> findReferences(Path[] files, Path declaration, String token) {
         // Batch pre-resolve all modules these candidate files belong to.
         // For multi-module Gradle/Maven: resolves all needed modules in fewer calls.
         // For single-module: no-op.
@@ -266,12 +252,7 @@ public class ReferenceProvider {
                 sources.add(prunedSource(candidateCompiler, candidate, token));
             }
             sources.add(new SourceFileObject(file));
-            for (var declarationSource : declarationSources) {
-                if (declarationSource == null || declarationSource.equals(file)) continue;
-                if (entry.getValue().contains(declarationSource)) continue;
-                sources.add(new SourceFileObject(declarationSource));
-            }
-            try (var task = candidateCompiler.compile(sources, true)) {
+            try (var task = candidateCompiler.compile(sources)) {
                 for (var location : findReferences(task)) {
                     locations.put(FindHelper.locationKey(location), location);
                 }

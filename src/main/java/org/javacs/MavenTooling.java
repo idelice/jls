@@ -1,14 +1,11 @@
 package org.javacs;
 
-import com.github.benmanes.caffeine.cache.Cache;
-import com.github.benmanes.caffeine.cache.Caffeine;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonParseException;
 import java.io.File;
 import java.io.IOException;
 import java.io.Reader;
-import java.io.Writer;
 import java.nio.file.Files;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Path;
@@ -23,17 +20,15 @@ import org.w3c.dom.Document;
 import org.w3c.dom.Element;
 import org.w3c.dom.NodeList;
 
-/**
- * All Maven knowledge: module graph resolution, dependency resolution, compiler args inference,
- * caching, and mvn subprocess management.
- */
+/** Runs Maven with the JLS extension once per build root, caches its output and tracks mvn processes. */
 public final class MavenTooling {
     private static final Logger LOG = Logger.getLogger("main");
     private static final Gson GSON = new GsonBuilder().disableHtmlEscaping().create();
-    private static final int CACHE_VERSION = 9;
+    private static final int CACHE_VERSION = 10;
+    private static final String GRAPH_FILE = "graph.properties";
+    private static final String STAMP_FILE = "stamp.json";
 
-    /** Any goal builds the reactor and fires the extension's afterProjectsRead hook. help:help is
-     * cheap and needs no effective-pom computation. */
+    /** Any goal loads the reactor and triggers the extension; help:help does no other work. */
     private static final String REACTOR_GOAL =
             "org.apache.maven.plugins:maven-help-plugin:3.5.2:help";
 
@@ -41,128 +36,122 @@ public final class MavenTooling {
 
     static final record PomStamp(String path, long size, long contentHash) {}
 
-    static final record MavenCache(
-            int version,
-            List<PomStamp> poms,
-            List<CachedMavenModule> modules,
-            Map<String, List<String>> dependencyGoals) {}
-    static final record CachedMavenModule(
-            String projectPath,
-            String projectDir,
-            List<String> sourceDirs,
-            List<String> testSourceDirs,
-            String mainOutputDir,
-            String testOutputDir,
-            List<String> moduleDeps,
-            List<String> testModuleDeps,
-            String sourceCompatibility,
-            List<String> compilerArgs,
-            String artifactId,
-            String coordinates) {}
-
-    // In-memory session layer: normalized workspace root -> the parsed-and-validated MavenCache
-    // for this server lifetime. Avoids re-reading/re-hashing the on-disk JSON on repeated lookups
-    // within one generation
-    private static final Cache<Path, MavenCache> SESSION_CACHE =
-            Caffeine.newBuilder().maximumSize(16).build();
-
-    static void invalidateCacheInputsSnapshot() {
-        SESSION_CACHE.invalidateAll();
-    }
+    static final record MavenCache(int version, List<PomStamp> poms) {}
     static final record MavenDependencies(
-            Set<Path> classpath, Set<Path> sources, Set<Path> sourceRoots) {
-        MavenDependencies(Set<Path> classpath, Set<Path> sources) {
-            this(classpath, sources, Set.of());
+            Set<Path> classpath, Set<Path> sources, Set<Path> sourceRoots) {}
+
+    /** {@code dir} holds the extension output; {@code process} is null when it came from the cache. */
+    private record Run(Path dir, Process process) {}
+
+    private static final Map<Path, Run> RUNS = new HashMap<>();
+
+    /** Kills and forgets the current runs; the next lookup checks the cache or starts a new run. */
+    static synchronized void invalidateCacheInputsSnapshot() {
+        for (var run : RUNS.values()) {
+            if (run.process() != null) run.process().destroyForcibly();
+        }
+        RUNS.clear();
+    }
+
+    // =========================================================================
+    // Maven Run
+    // =========================================================================
+
+    private static synchronized Run run(Path buildRoot, Path mavenHome, Map<String, String> envVars, Path first) {
+        var run = RUNS.get(buildRoot);
+        if (run != null) return run;
+        var dir = workspaceCacheDirectory(buildRoot, cacheHome(envVars));
+        if (cacheValid(readCacheFile(dir.resolve(STAMP_FILE))) && Files.exists(dir.resolve(GRAPH_FILE))) {
+            LOG.info("[maven] run cached=true");
+            run = new Run(dir, null);
+        } else {
+            run = new Run(dir, start(buildRoot, mavenHome, envVars, dir, first));
+        }
+        RUNS.put(buildRoot, run);
+        return run;
+    }
+
+    private static Process start(Path buildRoot, Path mavenHome, Map<String, String> envVars, Path dir, Path first) {
+        var started = System.nanoTime();
+        var startedMs = System.currentTimeMillis();
+        try {
+            var stamps = stampWorkspacePoms(buildRoot, mavenHome);
+            if (Files.exists(dir)) {
+                try (var walk = Files.walk(dir)) {
+                    walk.sorted(Comparator.reverseOrder()).forEach(MavenTooling::deleteIfExists);
+                }
+            }
+            Files.createDirectories(dir);
+            var command = new ArrayList<>(List.of(findMvnCommand(buildRoot, envVars), "--batch-mode",
+                    "-Dmaven.ext.class.path=" + dependencyExtension(),
+                    "-Djls.dependencies.dir=" + dir));
+            // The extension resolves the module containing this path first.
+            if (first != null) command.add("-Djls.dependencies.first=" + first);
+            command.add(REACTOR_GOAL);
+            var process = trackProcess(new ProcessBuilder(command).directory(buildRoot.toFile())
+                    .redirectError(ProcessBuilder.Redirect.INHERIT)
+                    .redirectOutput(ProcessBuilder.Redirect.DISCARD).start());
+            process.onExit().thenAccept(done -> {
+                untrackProcess(done);
+                try {
+                    var graph = dir.resolve(GRAPH_FILE);
+                    long graphMs = Files.exists(graph)
+                            ? Files.getLastModifiedTime(graph).toMillis() - startedMs
+                            : -1;
+                    long modules;
+                    try (var files = Files.list(dir)) {
+                        modules = files.filter(f -> f.toString().endsWith(".properties")).count() - 1;
+                    }
+                    LOG.info("[maven] run graph_ms=" + graphMs + " modules=" + modules + " total_ms="
+                            + (System.nanoTime() - started) / 1_000_000 + " exit=" + done.exitValue());
+                    if (done.exitValue() == 0) {
+                        Files.writeString(dir.resolve(STAMP_FILE), GSON.toJson(new MavenCache(CACHE_VERSION, stamps)));
+                    }
+                } catch (IOException | RuntimeException failure) {
+                    LOG.warning("[maven] run_finish_failed cause=" + failure.getMessage());
+                }
+            });
+            return process;
+        } catch (IOException | RuntimeException failure) {
+            LOG.warning("[maven] run_failed cause=" + failure.getMessage());
+            return null;
         }
     }
-    static final record MavenWorkspace(Path buildRoot, ModuleGraph graph) {}
+
+    /** Waits until the extension writes {@code name}; returns null if the process exits first. */
+    private static Properties await(Run run, String name) {
+        var file = run.dir().resolve(name);
+        try {
+            while (true) {
+                var alive = run.process() != null && run.process().isAlive();
+                if (Files.exists(file)) {
+                    var properties = new Properties();
+                    try (var input = Files.newInputStream(file)) { properties.load(input); }
+                    return properties;
+                }
+                if (!alive) break;
+                Thread.sleep(50);
+            }
+        } catch (InterruptedException failure) {
+            Thread.currentThread().interrupt();
+        } catch (IOException failure) {
+            LOG.warning("[maven] read_failed file=" + file + " cause=" + failure.getMessage());
+        }
+        LOG.warning("[maven] missing file=" + name + " process_alive="
+                + (run.process() != null && run.process().isAlive()));
+        return null;
+    }
 
     // =========================================================================
     // Module Graph Resolution
     // =========================================================================
 
     static ModuleGraph resolveModuleGraph(
-            Path workspaceRoot, Path mavenHome, Map<String, String> envVars) {
-        var pom = normalizePath(workspaceRoot).resolve("pom.xml");
-        if (!Files.exists(pom)) return ModuleGraph.EMPTY;
-        return resolveMavenModel(pom, mavenHome, envVars);
-    }
-
-    static MavenWorkspace resolveWorkspace(
-            Path workspaceRoot, Path candidateBuildRoot, Path mavenHome, Map<String, String> envVars) {
-        var workspace = normalizePath(workspaceRoot);
-        var buildRoot = normalizePath(candidateBuildRoot);
-        var graph = resolveModuleGraph(buildRoot, mavenHome, envVars);
-        if (ownsWorkspace(graph, workspace)) {
-            return new MavenWorkspace(buildRoot, graph);
-        }
-
-        var projectRoot = findProjectRoot(workspace);
-        if (projectRoot == null || projectRoot.equals(buildRoot)) {
-            return new MavenWorkspace(buildRoot, graph);
-        }
-        var result = new MavenWorkspace(projectRoot, resolveModuleGraph(projectRoot, mavenHome, envVars));
-        return result;
-    }
-
-    private static boolean ownsWorkspace(ModuleGraph graph, Path workspace) {
-        for (var module : graph.modules().values()) {
-            if (workspace.equals(module.projectDir())) return true;
-            for (var sourceDir : module.sourceDirs()) {
-                if (workspace.startsWith(sourceDir) || sourceDir.startsWith(workspace)) return true;
-            }
-        }
-        return false;
-    }
-
-    private static ModuleGraph resolveMavenModel(
-            Path pomXml, Path mavenHome, Map<String, String> envVars) {
-        var cacheHome = cacheHome(envVars);
-        var cached = loadCachedMavenModel(pomXml, mavenHome, cacheHome);
-        if (cached != null) {
-            CacheAudit.hit("infer_config.maven_model");
-            CacheAudit.load("infer_config.maven_model");
-            return cached;
-        }
-        CacheAudit.miss("infer_config.maven_model");
-
-        var graph = resolveModuleGraphFromExtension(pomXml, envVars);
-        if (graph != ModuleGraph.EMPTY) {
-            storeCachedMavenModel(pomXml, mavenHome, cacheHome, graph);
-            CacheAudit.store("infer_config.maven_model");
-        }
-        return graph;
-    }
-
-    /** Ask the Maven extension to dump the effective module model in one run. */
-    private static ModuleGraph resolveModuleGraphFromExtension(Path pomXml, Map<String, String> envVars) {
-        var buildRoot = normalizePath(pomXml).getParent();
-        Path output = null;
-        try {
-            output = Files.createTempFile("jls-module-graph", ".properties");
-            var command = List.of(findMvnCommand(buildRoot, envVars), "--batch-mode",
-                    "-Dmaven.ext.class.path=" + dependencyExtension(),
-                    "-Djls.dependencies.graph=" + output,
-                    REACTOR_GOAL);
-            var process = trackProcess(new ProcessBuilder(command).directory(buildRoot.toFile())
-                    .redirectError(ProcessBuilder.Redirect.INHERIT)
-                    .redirectOutput(ProcessBuilder.Redirect.DISCARD).start());
-            int exit;
-            try { exit = process.waitFor(); } finally { untrackProcess(process); }
-            if (!Files.exists(output)) return ModuleGraph.EMPTY;
-            if (exit != 0) LOG.warning("[maven] module_graph exit=" + exit);
-            var properties = new Properties();
-            try (var input = Files.newInputStream(output)) { properties.load(input); }
-            return parseModuleGraphFromProperties(buildRoot, properties);
-        } catch (InterruptedException failure) {
-            Thread.currentThread().interrupt();
-            return ModuleGraph.EMPTY;
-        } catch (IOException | RuntimeException failure) {
-            LOG.warning("[maven] module_graph_failed cause=" + failure.getMessage());
-            return ModuleGraph.EMPTY;
-        } finally {
-            if (output != null) deleteIfExists(output);
-        }
+            Path workspaceRoot, Path mavenHome, Map<String, String> envVars, Path first) {
+        var buildRoot = normalizePath(workspaceRoot);
+        if (!Files.exists(buildRoot.resolve("pom.xml"))) return ModuleGraph.EMPTY;
+        var properties = await(run(buildRoot, mavenHome, envVars, first), GRAPH_FILE);
+        return properties == null ? ModuleGraph.EMPTY : parseModuleGraphFromProperties(buildRoot, properties);
     }
 
     private static ModuleGraph parseModuleGraphFromProperties(Path buildRoot, Properties properties) {
@@ -284,23 +273,24 @@ public final class MavenTooling {
     // Dependency Resolution
     // =========================================================================
 
+    /** True if the module file exists, false while Maven is still running, null if it exited without it. */
+    static Boolean moduleReady(Path pomXml, Path mavenHome, Map<String, String> envVars, ModuleGraph.ModuleInfo module) {
+        var run = run(normalizePath(pomXml).getParent(), mavenHome, envVars, null);
+        if (Files.exists(run.dir().resolve(module.coordinates().replace(':', '.') + ".properties"))) return true;
+        return run.process() != null && run.process().isAlive() ? Boolean.FALSE : null;
+    }
+
+    /** Returns null while Maven is still resolving the module. */
     static MavenDependencies resolveModuleDependencies(
             Path pomXml, Path mavenHome, Map<String, String> envVars, ModuleGraph graph,
             ModuleGraph.ModuleInfo module, boolean testSources) {
-        var buildRoot = normalizePath(pomXml).getParent();
-        var selector = moduleSelector(buildRoot, module);
-        var cacheHome = cacheHome(envVars);
+        if (Boolean.FALSE.equals(moduleReady(pomXml, mavenHome, envVars, module))) return null;
+        var run = run(normalizePath(pomXml).getParent(), mavenHome, envVars, null);
+        var properties = await(run, module.coordinates().replace(':', '.') + ".properties");
         var scope = testSources ? "test" : "main";
-        var classpath = loadCachedMavenDependencies(pomXml, "source-classpath-" + scope, mavenHome, cacheHome, selector);
-        var sourceRoots = loadCachedMavenDependencies(pomXml, "source-roots-" + scope, mavenHome, cacheHome, selector);
-        var needsResolution = classpath == null || sourceRoots == null || classpath.stream().anyMatch(path -> !Files.exists(path));
-        if (needsResolution) {
-            var resolved = resolveSourceDependencies(buildRoot, envVars, module, selector);
-            var cache = goalsFromProperties(resolved, graph, module);
-            if (hasClasspath(cache)) storeCachedMavenDependencies(pomXml, mavenHome, cacheHome, cache, selector);
-            classpath = cache.get("source-classpath-" + scope);
-            sourceRoots = cache.get("source-roots-" + scope);
-        }
+        var classpath = properties == null ? Set.<Path>of() : propertyPaths(properties, scope + ".path.");
+        var sourceRoots = new LinkedHashSet<>(graph.transitiveSourceDirs(module.projectPath(), testSources));
+        if (properties != null) sourceRoots.addAll(propertyPaths(properties, scope + ".source."));
         var external = graph.externalClasspath(classpath);
         var sources = new LinkedHashSet<Path>();
         for (var dependency : external) {
@@ -309,134 +299,7 @@ public final class MavenTooling {
             var source = dependency.resolveSibling(name.substring(0, name.length() - 4) + "-sources.jar");
             if (Files.isRegularFile(source)) sources.add(source);
         }
-        return new MavenDependencies(external, Set.copyOf(sources), sourceRoots);
-    }
-
-    /** Resolve the whole reactor in one mvn run and populate every module's cache, so later module
-     * lookups are disk-cache hits instead of spawning one mvn per module. Modules are persisted
-     * incrementally as the Maven process resolves them. */
-    static void prefetchAllModuleDependencies(
-            Path pomXml, Path mavenHome, Map<String, String> envVars, ModuleGraph graph) {
-        var buildRoot = normalizePath(pomXml).getParent();
-        var cacheHome = cacheHome(envVars);
-        var started = System.nanoTime();
-        Path dir = null;
-        try {
-            dir = Files.createTempDirectory("jls-maven-prefetch");
-            var command = List.of(findMvnCommand(buildRoot, envVars), "--batch-mode",
-                    "-Dmaven.ext.class.path=" + dependencyExtension(),
-                    "-Djls.dependencies.dir=" + dir,
-                    REACTOR_GOAL);
-            var process = trackProcess(new ProcessBuilder(command).directory(buildRoot.toFile())
-                    .redirectError(ProcessBuilder.Redirect.INHERIT)
-                    .redirectOutput(ProcessBuilder.Redirect.DISCARD).start());
-            var byKey = new HashMap<String, ModuleGraph.ModuleInfo>();
-            for (var module : graph.modules().values()) {
-                byKey.put(module.coordinates().replace(':', '.'), module);
-            }
-            var stored = new HashSet<String>();
-            while (process.isAlive()) {
-                drainModuleFiles(dir, byKey, graph, pomXml, mavenHome, cacheHome, stored);
-                try { Thread.sleep(100); } catch (InterruptedException failure) {
-                    Thread.currentThread().interrupt();
-                    break;
-                }
-            }
-            try {
-                int exit = process.waitFor();
-                drainModuleFiles(dir, byKey, graph, pomXml, mavenHome, cacheHome, stored);
-                LOG.info("[maven] prefetch_all modules=" + stored.size() + " total=" + graph.modules().size()
-                        + " exit=" + exit + " ms=" + (System.nanoTime() - started) / 1_000_000);
-            } finally {
-                untrackProcess(process);
-            }
-        } catch (InterruptedException failure) {
-            Thread.currentThread().interrupt();
-            LOG.warning("[maven] prefetch_all interrupted");
-        } catch (IOException | RuntimeException failure) {
-            LOG.warning("[maven] prefetch_all_failed cause=" + failure.getMessage());
-        } finally {
-            if (dir != null) {
-                try (var walk = Files.walk(dir)) {
-                    walk.sorted(Comparator.reverseOrder()).forEach(MavenTooling::deleteIfExists);
-                } catch (IOException ignored) {}
-            }
-        }
-    }
-
-    private static void drainModuleFiles(Path dir, Map<String, ModuleGraph.ModuleInfo> byKey,
-            ModuleGraph graph, Path pomXml, Path mavenHome, Path cacheHome, Set<String> stored) {
-        var buildRoot = normalizePath(pomXml).getParent();
-        List<Path> files;
-        try (var stream = Files.list(dir)) { files = stream.toList(); }
-        catch (IOException failure) { return; }
-        for (var file : files) {
-            var name = file.getFileName().toString();
-            if (!name.endsWith(".properties")) continue;
-            var key = name.substring(0, name.length() - ".properties".length());
-            var module = byKey.get(key);
-            if (module == null) { deleteIfExists(file); continue; }
-            var selector = moduleSelector(buildRoot, module);
-            if (!stored.add(selector)) { deleteIfExists(file); continue; }
-            var properties = new Properties();
-            try (var input = Files.newInputStream(file)) { properties.load(input); }
-            catch (IOException failure) { continue; } // torn write; retry next poll
-            deleteIfExists(file);
-            var goals = goalsFromProperties(properties, graph, module);
-            if (!hasClasspath(goals)) continue;
-            storeCachedMavenDependencies(pomXml, mavenHome, cacheHome, goals, selector);
-        }
-    }
-
-    /** Turn an extension dump's main/test path+source properties into per-scope cache goals. */
-    private static Map<String, Set<Path>> goalsFromProperties(
-            Properties properties, ModuleGraph graph, ModuleGraph.ModuleInfo module) {
-        var goals = new LinkedHashMap<String, Set<Path>>();
-        for (var scope : List.of("main", "test")) {
-            var classpath = propertyPaths(properties, scope + ".path.");
-            var sources = propertyPaths(properties, scope + ".source.");
-            var roots = new LinkedHashSet<>(graph.transitiveSourceDirs(module.projectPath(), scope.equals("test")));
-            roots.addAll(sources);
-            goals.put("source-classpath-" + scope, classpath);
-            goals.put("source-roots-" + scope, Set.copyOf(roots));
-        }
-        return goals;
-    }
-
-    private static boolean hasClasspath(Map<String, Set<Path>> goals) {
-        return !goals.get("source-classpath-main").isEmpty()
-                || !goals.get("source-classpath-test").isEmpty();
-    }
-
-    private static Properties resolveSourceDependencies(
-            Path buildRoot, Map<String, String> envVars, ModuleGraph.ModuleInfo module, String selector) {
-        var result = new Properties();
-        Path output = null;
-        try {
-            output = Files.createTempFile("jls-maven-dependencies", ".properties");
-            var command = List.of(findMvnCommand(buildRoot, envVars), "--batch-mode",
-                    "-Dmaven.ext.class.path=" + dependencyExtension(),
-                    "-Djls.dependencies.output=" + output,
-                    "-Djls.dependencies.project=" + module.coordinates(),
-                    "-pl", selector, "-am", REACTOR_GOAL);
-            var started = System.nanoTime();
-            var process = trackProcess(new ProcessBuilder(command).directory(buildRoot.toFile())
-                    .redirectError(ProcessBuilder.Redirect.INHERIT)
-                    .redirectOutput(ProcessBuilder.Redirect.DISCARD).start());
-            int exit;
-            try { exit = process.waitFor(); } finally { untrackProcess(process); }
-            try (var input = Files.newInputStream(output)) { result.load(input); }
-            LOG.info("[maven] source_dependencies module=" + module.projectPath() + " exit=" + exit
-                    + " complete=" + result.getProperty("complete", "false")
-                    + " ms=" + (System.nanoTime() - started) / 1_000_000);
-        } catch (InterruptedException failure) {
-            Thread.currentThread().interrupt();
-        } catch (IOException | RuntimeException failure) {
-            LOG.warning("[maven] partial_dependencies module=" + module.projectPath() + " cause=" + failure.getMessage());
-        } finally {
-            if (output != null) deleteIfExists(output);
-        }
-        return result;
+        return new MavenDependencies(external, Set.copyOf(sources), Set.copyOf(sourceRoots));
     }
 
     private static Set<Path> propertyPaths(Properties properties, String prefix) {
@@ -462,147 +325,9 @@ public final class MavenTooling {
         }
     }
 
-    private static String moduleSelector(Path buildRoot, ModuleGraph.ModuleInfo module) {
-        var selector = buildRoot.relativize(module.projectDir()).toString();
-        return selector.isBlank() ? "." : selector.replace(File.separatorChar, '/');
-    }
-
     // =========================================================================
     // Caching
     // =========================================================================
-
-    static Set<Path> loadCachedMavenDependencies(Path pomXml, String goal, Path mavenHome, Path cacheHome, String modulePath) {
-        var workspaceRoot = normalizePath(pomXml).getParent();
-        var cache = readValidatedCache(workspaceRoot, cacheHome, modulePath);
-        if (cache == null || cache.dependencyGoals() == null) {
-            LOG.fine("[maven-cache] miss goal=" + goal + " module=" + modulePath + " reason=no_valid_cache");
-            return null;
-        }
-        var dependencies = cache.dependencyGoals().get(goal);
-        if (dependencies == null) {
-            LOG.fine("[maven-cache] miss goal=" + goal + " module=" + modulePath + " reason=no_entry");
-            return null;
-        }
-        LOG.fine("[maven-cache] hit goal=" + goal + " module=" + modulePath + " deps=" + dependencies.size());
-        var result = new LinkedHashSet<Path>();
-        for (var dependency : dependencies) result.add(Paths.get(dependency));
-        return Set.copyOf(result);
-    }
-
-    static boolean hasValidMavenCache(Path workspaceRoot, Map<String, String> envVars) {
-        return readValidatedCache(normalizePath(workspaceRoot), cacheHome(envVars), null) != null;
-    }
-
-    private static ModuleGraph loadCachedMavenModel(
-            Path pomXml, Path mavenHome, Path cacheHome) {
-        var workspaceRoot = normalizePath(pomXml).getParent();
-        var cache = readValidatedCache(workspaceRoot, cacheHome, null);
-        if (cache == null || cache.modules() == null) {
-            return null;
-        }
-
-        var modules = new LinkedHashMap<String, ModuleGraph.ModuleInfo>();
-        for (var cached : cache.modules()) {
-            var sourceDirs = cached.sourceDirs() == null
-                    ? List.<Path>of()
-                    : cached.sourceDirs().stream().map(Paths::get).toList();
-            modules.put(cached.projectPath(), new ModuleGraph.ModuleInfo(
-                    cached.projectPath(),
-                    Paths.get(cached.projectDir()),
-                    sourceDirs,
-                    cached.testSourceDirs() == null ? List.of() : cached.testSourceDirs().stream().map(Paths::get).toList(),
-                    cached.mainOutputDir() == null ? null : Paths.get(cached.mainOutputDir()),
-                    cached.testOutputDir() == null ? null : Paths.get(cached.testOutputDir()),
-                    List.of(),
-                    cached.moduleDeps() == null ? List.of() : cached.moduleDeps(),
-                    cached.testModuleDeps() == null ? List.of() : cached.testModuleDeps(),
-                    cached.sourceCompatibility(),
-                    cached.compilerArgs() == null ? List.of() : cached.compilerArgs(),
-                    cached.artifactId(),
-                    cached.coordinates()));
-        }
-        return new ModuleGraph(Collections.unmodifiableMap(modules));
-    }
-
-    private static void storeCachedMavenModel(
-            Path pomXml, Path mavenHome, Path cacheHome, ModuleGraph graph) {
-        var workspaceRoot = normalizePath(pomXml).getParent();
-        var cacheFile = workspaceCacheFile(workspaceRoot, cacheHome, null);
-        var cache = readCacheFile(cacheFile);
-        var poms = stampWorkspacePoms(workspaceRoot, mavenHome);
-        var modules = graph.modules().values().stream()
-                .map(module -> new CachedMavenModule(
-                        module.projectPath(),
-                        module.projectDir().toString(),
-                        module.sourceDirs().stream().map(Path::toString).toList(),
-                        module.testSourceDirs().stream().map(Path::toString).toList(),
-                        module.mainOutputDir() == null ? null : module.mainOutputDir().toString(),
-                        module.testOutputDir() == null ? null : module.testOutputDir().toString(),
-                        module.moduleDeps(),
-                        module.testModuleDeps(),
-                        module.sourceCompatibility(),
-                        module.compilerArgs(),
-                        module.artifactId(),
-                        module.coordinates()))
-                .toList();
-        var goals = cacheValid(cache) && cache.dependencyGoals() != null
-                ? cache.dependencyGoals() : Map.<String, List<String>>of();
-        writeCache(cacheFile, workspaceRoot, true, new MavenCache(CACHE_VERSION, poms, modules, goals));
-    }
-
-    static synchronized void storeCachedMavenDependencies(
-            Path pomXml,
-            Path mavenHome,
-            Path cacheHome,
-            Map<String, Set<Path>> dependencies,
-            String modulePath) {
-        var workspaceRoot = normalizePath(pomXml).getParent();
-        var cacheFile = workspaceCacheFile(workspaceRoot, cacheHome, modulePath);
-        var cache = readCacheFile(cacheFile);
-        var valid = cacheValid(cache);
-        var poms = valid ? cache.poms() : stampWorkspacePoms(workspaceRoot, mavenHome);
-        var goals = new LinkedHashMap<String, List<String>>();
-        if (valid && cache.dependencyGoals() != null) goals.putAll(cache.dependencyGoals());
-        var modules = valid && cache.modules() != null ? cache.modules() : List.<CachedMavenModule>of();
-        for (var dependencySet : dependencies.entrySet()) {
-            var dependencyStrings = dependencySet.getValue().stream()
-                    .map(path -> path.toAbsolutePath().normalize().toString()).sorted().toList();
-            goals.put(dependencySet.getKey(), dependencyStrings);
-        }
-        writeCache(cacheFile, workspaceRoot, false, new MavenCache(CACHE_VERSION, poms, modules, goals));
-    }
-
-    private static void writeCache(Path cacheFile, Path workspaceRoot, boolean isRoot, MavenCache cache) {
-        try {
-            Files.createDirectories(cacheFile.getParent());
-            try (Writer writer = Files.newBufferedWriter(cacheFile)) {
-                GSON.toJson(cache, writer);
-            }
-            if (isRoot) SESSION_CACHE.put(normalizePath(workspaceRoot), cache);
-        } catch (IOException e) {
-            LOG.fine(String.format("Failed to write Maven cache %s: %s", cacheFile, e.getMessage()));
-        }
-    }
-
-    private static MavenCache readValidatedCache(Path workspaceRoot, Path cacheHome, String modulePath) {
-        var normalizedRoot = normalizePath(workspaceRoot);
-        // Session cache holds the root (modules==null) cache. Module-scoped files share the same pom
-        // stamps, so a session-cache hit on the root proves disk poms are unchanged for this generation.
-        if (modulePath == null) {
-            var session = SESSION_CACHE.getIfPresent(normalizedRoot);
-            if (session != null) {
-                LOG.fine("[maven-cache] hit reason=session module=root");
-                return session;
-            }
-        }
-        var cache = readCacheFile(workspaceCacheFile(normalizedRoot, cacheHome, modulePath));
-        if (!cacheValid(cache)) {
-            LOG.fine("[maven-cache] miss module=" + modulePath + " reason=invalid_or_missing");
-            return null;
-        }
-        if (modulePath == null) SESSION_CACHE.put(normalizedRoot, cache);
-        return cache;
-    }
 
     private static boolean cacheValid(MavenCache cache) {
         if (cache == null || cache.version() != CACHE_VERSION || cache.poms() == null) return false;
@@ -630,14 +355,6 @@ public final class MavenTooling {
             LOG.fine(String.format("Failed to read Maven cache file %s: %s", cacheFile, e.getMessage()));
             return null;
         }
-    }
-
-    static Path workspaceCacheFile(Path workspaceRoot, Path cacheHome, String modulePath) {
-        var normalizedRoot = normalizePath(workspaceRoot);
-        var dir = workspaceCacheDirectory(normalizedRoot, cacheHome);
-        var moduleDir = (modulePath == null || modulePath.isBlank()) ? "root" : modulePath.replace(",", "_").replace("/", "_");
-        var result = dir.resolve(moduleDir).resolve("maven-inference.json");
-        return result;
     }
 
     private static Path workspaceCacheDirectory(Path workspaceRoot, Path cacheHome) {
@@ -691,25 +408,10 @@ public final class MavenTooling {
         return buildRoot;
     }
 
-    private static Path findProjectRoot(Path workspace) {
-        for (var directory = workspace; directory != null; directory = directory.getParent()) {
-            if (Files.exists(directory.resolve("pom.xml"))) return directory;
-        }
-        return null;
-    }
-
     private static boolean declaresModuleContaining(Path pom, Path projectDir, Path workspace) {
         var document = parseXml(pom);
         if (document == null) return false;
-        var moduleNames = new ArrayList<String>();
-        var directModules = firstChild(document.getDocumentElement(), "modules");
-        moduleNames.addAll(childTexts(directModules, "module"));
-        var profiles = firstChild(document.getDocumentElement(), "profiles");
-        if (profiles != null) {
-            for (var profile : elements(profiles.getChildNodes())) {
-                moduleNames.addAll(childTexts(firstChild(profile, "modules"), "module"));
-            }
-        }
+        var moduleNames = childTexts(firstChild(document.getDocumentElement(), "modules"), "module");
         for (var moduleName : moduleNames) {
             if (!isConcrete(moduleName)) continue;
             var module = projectDir.resolve(moduleName).toAbsolutePath().normalize();

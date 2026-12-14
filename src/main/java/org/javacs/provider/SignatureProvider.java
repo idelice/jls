@@ -69,7 +69,7 @@ public class SignatureProvider {
             buffer.insert(endOfLine(buffer, (int) cursor), ';');
             var pruned = buffer.toString();
             var source = new SourceFileObject(file, pruned, Instant.now());
-            try (var task = compiler.compile(List.of(source), true)) {
+            try (var task = compiler.compile(List.of(source))) {
                 var root = task.root(source);
                 if (root == null) return NOT_SUPPORTED;
                 var invocation = new FindInvocationAt(task.task).scan(root, (Long) cursor);
@@ -368,7 +368,7 @@ public class SignatureProvider {
         return simpleName;
     }
 
-    /** Fallback for workspace declarations unavailable to this bounded compilation. */
+    /** Fallback when the declaration is not available in this compilation. */
     private String buildLabelFromIndex(IndexedMember member) {
         var name = member.kind == CompletionItemKind.Constructor
                 ? TypeNames.simpleName(member.ownerType)

@@ -171,15 +171,14 @@ class InferConfig {
         }
         cachedModuleGraph = switch (buildSystem()) {
             case GRADLE -> GradleTooling.resolveModuleGraph(buildRoot(), cacheHome(this.envVars));
-            case MAVEN -> {
-                var workspace = MavenTooling.resolveWorkspace(
-                        workspaceRoot, buildRoot(), mavenHome, envVars);
-                buildRoot = workspace.buildRoot();
-                yield workspace.graph();
-            }
+            case MAVEN -> MavenTooling.resolveModuleGraph(buildRoot(), mavenHome, envVars, workspaceRoot.toAbsolutePath().normalize());
             default -> ModuleGraph.EMPTY;
         };
         return cachedModuleGraph;
+    }
+
+    Boolean mavenModuleReady(ModuleGraph.ModuleInfo module) {
+        return MavenTooling.moduleReady(buildRoot().resolve("pom.xml"), mavenHome, envVars, module);
     }
 
     MavenTooling.MavenDependencies mavenModuleDependencies(
@@ -198,15 +197,6 @@ class InferConfig {
         sources.addAll(resolveExternalDependencies(true));
         return new MavenTooling.MavenDependencies(
                 Set.copyOf(classpath), Set.copyOf(sources), resolved.sourceRoots());
-    }
-
-    void prefetchAllModuleDependencies() {
-        MavenTooling.prefetchAllModuleDependencies(
-                buildRoot().resolve("pom.xml"), mavenHome, envVars, moduleGraph());
-    }
-
-    boolean hasWarmDependencyCache() {
-        return MavenTooling.hasValidMavenCache(buildRoot(), envVars);
     }
 
     /**

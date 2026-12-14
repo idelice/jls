@@ -19,55 +19,45 @@ public final class SourceDependencies extends AbstractMavenLifecycleParticipant 
     private RepositorySystem repositorySystem;
 
     @Override public void afterProjectsRead(MavenSession session) throws MavenExecutionException {
-        String graph = session.getUserProperties().getProperty("jls.dependencies.graph");
-        if (graph != null) { dumpGraphModel(session, graph); return; }
-        String output = session.getUserProperties().getProperty("jls.dependencies.output");
         String dir = session.getUserProperties().getProperty("jls.dependencies.dir");
-        if (output == null && dir == null) return;
-        String selected = session.getUserProperties().getProperty("jls.dependencies.project");
+        if (dir == null) return;
         Map<String, MavenProject> projects = new LinkedHashMap<>();
         for (MavenProject project : session.getAllProjects()) projects.put(project.getGroupId() + ":" + project.getArtifactId() + ":" + project.getVersion(), project);
-        if (output != null) {
-            // Single-module mode (lazy): one file for the selected module.
-            MavenProject target = projects.get(selected);
-            if (target == null) throw new MavenExecutionException("JLS module not found: " + selected, (File) null);
+        // The graph goes first so the server can start before dependencies resolve, then one file
+        // per module. All files are written atomically.
+        dumpGraphModel(session, new File(dir, "graph.properties"));
+        List<MavenProject> order = new ArrayList<>(session.getAllProjects());
+        String first = session.getUserProperties().getProperty("jls.dependencies.first");
+        if (first != null) {
+            java.nio.file.Path path = java.nio.file.Paths.get(first);
+            MavenProject best = null;
+            for (MavenProject project : order) {
+                if (project.getBasedir() == null || !path.startsWith(project.getBasedir().toPath())) continue;
+                if (best == null || project.getBasedir().toPath().getNameCount() > best.getBasedir().toPath().getNameCount()) best = project;
+            }
+            if (best != null) { order.remove(best); order.add(0, best); }
+        }
+        for (MavenProject project : order) {
             Properties result = new Properties();
             result.setProperty("complete", "true");
-            resolveScope(session, target, projects, false, result);
-            resolveScope(session, target, projects, true, result);
-            try (OutputStream stream = new FileOutputStream(output)) {
-                result.store(stream, "JLS external dependencies; workspace artifacts resolved as sources");
-            } catch (IOException failure) {
-                throw new MavenExecutionException("Cannot write JLS dependencies", failure);
-            }
-        } else {
-            // Eager whole-reactor mode: write one file per module as soon as it resolves, so the
-            // server can persist each module's classpath incrementally instead of after the full run.
-            for (MavenProject project : session.getAllProjects()) {
-                String key = project.getGroupId() + "." + project.getArtifactId() + "." + project.getVersion();
-                Properties result = new Properties();
-                result.setProperty("complete", "true");
-                resolveScope(session, project, projects, false, result);
-                resolveScope(session, project, projects, true, result);
-                File tmp = new File(dir, key + ".properties.tmp");
-                File dest = new File(dir, key + ".properties");
-                try (OutputStream stream = new FileOutputStream(tmp)) {
-                    result.store(stream, null);
-                } catch (IOException failure) {
-                    throw new MavenExecutionException("Cannot write JLS dependencies", failure);
-                }
-                try {
-                    Files.move(tmp.toPath(), dest.toPath(), StandardCopyOption.REPLACE_EXISTING);
-                } catch (IOException failure) {
-                    throw new MavenExecutionException("Cannot write JLS dependencies", failure);
-                }
-            }
+            resolveScope(session, project, projects, false, result);
+            resolveScope(session, project, projects, true, result);
+            store(result, new File(dir, project.getGroupId() + "." + project.getArtifactId() + "." + project.getVersion() + ".properties"));
         }
     }
 
-    /** Emit the full module graph (tree, source/output dirs, deps, compiler args) so the server
-     * can build its module model from Maven itself instead of re-parsing effective poms. */
-    private static void dumpGraphModel(MavenSession session, String graphFile) throws MavenExecutionException {
+    private static void store(Properties properties, File dest) throws MavenExecutionException {
+        File tmp = new File(dest.getPath() + ".tmp");
+        try (OutputStream stream = new FileOutputStream(tmp)) {
+            properties.store(stream, null);
+            Files.move(tmp.toPath(), dest.toPath(), StandardCopyOption.REPLACE_EXISTING);
+        } catch (IOException failure) {
+            throw new MavenExecutionException("Cannot write " + dest, failure);
+        }
+    }
+
+    /** Writes the module graph: tree, source and output dirs, dependencies and compiler args. */
+    private static void dumpGraphModel(MavenSession session, File graphFile) throws MavenExecutionException {
         Properties out = new Properties();
         for (MavenProject project : session.getAllProjects()) {
             String k = project.getGroupId() + "." + project.getArtifactId() + "." + project.getVersion();
@@ -98,8 +88,7 @@ public final class SourceDependencies extends AbstractMavenLifecycleParticipant 
             List<String> args = compilerArgs(project);
             for (int ai = 0; ai < args.size(); ai++) out.setProperty(k + ".compilerArg." + ai, args.get(ai));
         }
-        try (OutputStream stream = new FileOutputStream(graphFile)) { out.store(stream, "JLS module graph"); }
-        catch (IOException e) { throw new MavenExecutionException("Cannot write JLS module graph", e); }
+        store(out, graphFile);
     }
 
     private static List<String> compilerArgs(MavenProject project) {

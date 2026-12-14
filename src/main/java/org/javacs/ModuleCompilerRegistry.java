@@ -14,6 +14,7 @@ final class ModuleCompilerRegistry implements AutoCloseable {
     private static final Logger LOG = Logger.getLogger("main");
     private final JavaLanguageServer server;
     final Map<String, ModuleCompiler> moduleCompilers = new ConcurrentHashMap<>();
+    private final Map<String, ModuleGraph.ModuleInfo> pending = new HashMap<>();
     private final Map<String, GradleTooling.ResolvedModule> gradleDependencies = new HashMap<>();
     InferConfig inferredConfig;
     boolean moduleScopedMaven;
@@ -55,6 +56,7 @@ final class ModuleCompilerRegistry implements AutoCloseable {
     @Override public void close() {
         moduleCompilers.values().forEach(ModuleCompiler::close);
         moduleCompilers.clear();
+        pending.clear();
         gradleDependencies.clear();
     }
 
@@ -72,6 +74,16 @@ final class ModuleCompilerRegistry implements AutoCloseable {
         var existing = moduleCompilers.get(key);
         if (existing != null) {
             return existing.compiler;
+        }
+        if (moduleScopedMaven && Boolean.FALSE.equals(inferredConfig.mavenModuleReady(module))) {
+            var roots = server.moduleGraph.transitiveSourceDirs(module.projectPath(), module.isTestSource(file));
+            includeSources(roots);
+            var provisional = new JavaCompilerService(Set.of(), Set.of(), server.settings.addExports(), compilerArguments(module));
+            provisional.setSourceRoots(roots);
+            moduleCompilers.put(key, new ModuleCompiler(provisional, roots));
+            pending.put(key, module);
+            LOG.info("[module] provisional id=" + key);
+            return provisional;
         }
         var started = System.nanoTime();
         // A single-module project resolves once at startup; announcing it only adds UI noise.
@@ -101,6 +113,25 @@ final class ModuleCompilerRegistry implements AutoCloseable {
         } finally {
             if (token != null) server.progress.end(token, "Module resolved");
         }
+    }
+
+    /** Drops provisional compilers whose Maven module file now exists and returns their keys. */
+    synchronized Set<String> upgradePending() {
+        var upgraded = new HashSet<String>();
+        for (var entry : new ArrayList<>(pending.entrySet())) {
+            var ready = inferredConfig.mavenModuleReady(entry.getValue());
+            if (Boolean.FALSE.equals(ready)) continue;
+            pending.remove(entry.getKey());
+            if (ready == null) {
+                LOG.warning("[module] provisional_final id=" + entry.getKey() + " (Maven run ended without module file)");
+                continue;
+            }
+            var old = moduleCompilers.remove(entry.getKey());
+            if (old != null) old.close();
+            upgraded.add(entry.getKey());
+            LOG.info("[module] upgraded id=" + entry.getKey());
+        }
+        return upgraded;
     }
 
     boolean multiModule() {

@@ -166,7 +166,7 @@ public class CompletionProvider {
             } else {
                 route = annotationName ? "ANNOTATION_NAME" : annotation != null ? "ANNOTATION" : "IDENTIFIER";
                 var source = new SourceFileObject(file, prep.contents(), Instant.now());
-                try (var task = compiler.compile(List.of(source), true)) {
+                try (var task = compiler.compile(List.of(source))) {
                     if (annotationName) list = completeAnnotationName(prep, partial, task);
                     else if (annotation != null) list = completeAnnotation(prep, path, partial, annotation, task);
                     else list = completeIdentifier(prep.task(), path, prep.contents(), prep.cursor(), partial, task);
@@ -396,7 +396,7 @@ public class CompletionProvider {
         try {
             var file = Paths.get(parseTask.root().getSourceFile().toUri());
             var source = new SourceFileObject(file, contents, Instant.now());
-            try (var task = compiler.compile(List.of(source), true)) {
+            try (var task = compiler.compile(List.of(source))) {
                 var trees = Trees.instance(task.task);
                 var path = new FindCompletionsAt(task.task).scan(task.root(file), cursor);
                 if (path == null) return EMPTY;
@@ -730,7 +730,7 @@ public class CompletionProvider {
         var file = Paths.get(prep.task().root().getSourceFile().toUri());
         var source = new SourceFileObject(file, terminateCompletionLine(prep.contents(), prep.cursor()), Instant.now());
         var list = new CompletionList();
-        try (var task = compiler.compile(List.of(source), true)) {
+        try (var task = compiler.compile(List.of(source))) {
             var root = task.root(source);
             var path = root == null ? null : new FindCompletionsAt(task.task).scan(root, prep.cursor());
             var selector = switchExpression(path);
