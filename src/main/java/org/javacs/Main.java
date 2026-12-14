@@ -29,8 +29,10 @@ public class Main {
             // Logger.getLogger("").addHandler(new FileHandler("javacs.%u.log", false));
             setRootFormat();
 
-            // Safety net: kill orphaned Maven subprocesses on JVM exit
-            Runtime.getRuntime().addShutdownHook(new Thread(MavenTooling::destroyAllProcesses, "jls-shutdown-cleanup"));
+            // Kill build-tool subprocesses (and anything they started) however the JVM exits.
+            Runtime.getRuntime().addShutdownHook(new Thread(
+                    () -> ProcessHandle.current().descendants().forEach(ProcessHandle::destroyForcibly),
+                    "jls-shutdown-cleanup"));
 
             LOG.info(
                     String.format(
@@ -40,6 +42,8 @@ public class Main {
                             System.getProperty("java.home")));
 
             LSP.connect(JavaLanguageServer::new, System.in, System.out);
+            // A lingering non-daemon thread must not keep the JVM and its heap alive after the client left.
+            System.exit(0);
         } catch (Throwable t) {
             LOG.log(Level.SEVERE, t.getMessage(), t);
 

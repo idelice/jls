@@ -94,11 +94,10 @@ public final class MavenTooling {
             // The extension resolves the module containing this path first.
             if (first != null) command.add("-Djls.dependencies.first=" + first);
             command.add(REACTOR_GOAL);
-            var process = trackProcess(new ProcessBuilder(command).directory(buildRoot.toFile())
+            var process = new ProcessBuilder(command).directory(buildRoot.toFile())
                     .redirectError(ProcessBuilder.Redirect.INHERIT)
-                    .redirectOutput(ProcessBuilder.Redirect.DISCARD).start());
+                    .redirectOutput(ProcessBuilder.Redirect.DISCARD).start();
             process.onExit().thenAccept(done -> {
-                untrackProcess(done);
                 try {
                     var graph = dir.resolve(GRAPH_FILE);
                     long graphMs = Files.exists(graph)
@@ -446,30 +445,6 @@ public final class MavenTooling {
             if (workspace.startsWith(module)) return true;
         }
         return false;
-    }
-
-    // Track active Maven subprocesses for cleanup on shutdown
-    private static final List<Process> activeProcesses = Collections.synchronizedList(new ArrayList<>());
-
-    /** Kill all tracked Maven subprocesses. Call on server shutdown. */
-    static void destroyAllProcesses() {
-        var snapshot = new ArrayList<>(activeProcesses);
-        activeProcesses.clear();
-        for (var process : snapshot) {
-            if (process.isAlive()) {
-                process.destroyForcibly();
-                LOG.info("[maven] killed orphaned subprocess pid=" + process.pid());
-            }
-        }
-    }
-
-    static Process trackProcess(Process process) {
-        activeProcesses.add(process);
-        return process;
-    }
-
-    static void untrackProcess(Process process) {
-        activeProcesses.remove(process);
     }
 
     static String findMvnCommand(Path projectDir, Map<String, String> envVars) {

@@ -248,18 +248,6 @@ public class LSP {
                 }
             }
 
-            private boolean kill() {
-                LOG.info("Read stream has been closed, putting kill message onto queue...");
-                forceExitAfterGrace();
-                try {
-                    pending.put(endOfStream);
-                    return true;
-                } catch (Exception e) {
-                    LOG.log(Level.SEVERE, "Failed to put kill message onto queue, will try again...", e);
-                    return false;
-                }
-            }
-
             @Override
             public void run() {
                 LOG.info("Placing incoming messages on queue...");
@@ -271,7 +259,11 @@ public class LSP {
                         peek(message);
                         pending.put(message);
                     } catch (EndOfStream __) {
-                        if (kill()) return;
+                        LOG.info("Read stream has been closed, putting kill message onto queue...");
+                        forceExitAfterGrace();
+                        // If the queue is full, the watchdog still exits.
+                        pending.offer(endOfStream);
+                        return;
                     } catch (Exception e) {
                         LOG.log(Level.SEVERE, e.getMessage(), e);
                     }
