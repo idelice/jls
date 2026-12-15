@@ -385,8 +385,9 @@ public class LombokStubInjector {
 
     private int injectBuilder(
             JCClassDecl classDecl, List<JCVariableDecl> fields, boolean explicitConstructorWritten) {
+        // Records build through their canonical constructor, which javac adds after parsing.
+        var isRecord = classDecl.getKind() == Tree.Kind.RECORD;
         if (classDecl.getKind() == Tree.Kind.ENUM
-                || classDecl.getKind() == Tree.Kind.RECORD
                 || (classDecl.mods.flags & Flags.ABSTRACT) != 0) {
             LOG.fine("[lombok-source-compile] builder=skipped class=" + classDecl.getSimpleName()
                     + " reason=unsupported-class-kind");
@@ -395,7 +396,7 @@ public class LombokStubInjector {
         if (hasAnnotation(classDecl.getModifiers(), "SuperBuilder")) {
             return injectSuperBuilder(classDecl, fields);
         }
-        if (explicitConstructorWritten) {
+        if (!isRecord && explicitConstructorWritten) {
             LOG.fine("[lombok-source-compile] builder=skipped class=" + classDecl.getSimpleName()
                     + " reason=explicit-constructor");
             return 0;
@@ -406,7 +407,7 @@ public class LombokStubInjector {
                         && f.init != null
                         && !hasAnnotation(f.getModifiers(), "NonFinal")))
                 .collect(List.collector());
-        if (!hasExplicitConstructor(classDecl, constructorFields.size())) {
+        if (!isRecord && !hasExplicitConstructor(classDecl, constructorFields.size())) {
             LOG.fine("[lombok-source-compile] builder=skipped class=" + classDecl.getSimpleName()
                     + " reason=no-all-args-constructor");
             return 0;
@@ -419,12 +420,9 @@ public class LombokStubInjector {
         var options = LombokAnnotations.builderOptions(
                 root, classDecl.getModifiers(), classDecl.getSimpleName().toString());
         var builderName = options.builderClassName();
-        if (hasNestedClass(classDecl, builderName)) {
-            LOG.fine("[lombok-source-compile] builder=skipped class=" + classDecl.getSimpleName()
-                    + " reason=explicit-builder-type");
-            return 0;
-        }
-        if (hasExplicitMethod(classDecl, options.builderMethodName(), 0)) {
+        // Like Lombok, a hand-written builder class only receives the members it does not declare.
+        var existingBuilder = nestedClass(classDecl, builderName);
+        if (existingBuilder == null && hasExplicitMethod(classDecl, options.builderMethodName(), 0)) {
             LOG.fine("[lombok-source-compile] builder=skipped class=" + classDecl.getSimpleName()
                     + " reason=explicit-builder-method");
             return 0;
@@ -462,18 +460,32 @@ public class LombokStubInjector {
             }
         }
         members.add(createBuilderBuildMethod(classDecl, options.buildMethodName()));
-        var builderClass = make.ClassDef(
-                make.Modifiers(Flags.PUBLIC | Flags.STATIC | Flags.GENERATED_MEMBER),
-                builderType,
-                List.nil(),
-                null,
-                List.nil(),
-                List.from(members));
-        classDecl.defs = classDecl.defs.append(builderClass);
-        classDecl.defs = classDecl.defs.append(
-                createBuilderFactory(options.builderMethodName(), builderType));
-        injected += 2;
-        if (options.toBuilder()) {
+        if (existingBuilder != null) {
+            injected = 0;
+            for (var member : members) {
+                var declared = member instanceof JCMethodDecl method
+                        ? hasExplicitMethod(existingBuilder, method.name.toString(), method.params.size())
+                        : hasField(existingBuilder, ((JCVariableDecl) member).name.toString());
+                if (declared) continue;
+                existingBuilder.defs = existingBuilder.defs.append(member);
+                injected++;
+            }
+        } else {
+            classDecl.defs = classDecl.defs.append(make.ClassDef(
+                    make.Modifiers(Flags.PUBLIC | Flags.STATIC | Flags.GENERATED_MEMBER),
+                    builderType,
+                    List.nil(),
+                    null,
+                    List.nil(),
+                    List.from(members)));
+            injected++;
+        }
+        if (!hasExplicitMethod(classDecl, options.builderMethodName(), 0)) {
+            classDecl.defs = classDecl.defs.append(
+                    createBuilderFactory(options.builderMethodName(), builderType));
+            injected++;
+        }
+        if (options.toBuilder() && !hasExplicitMethod(classDecl, "toBuilder", 0)) {
             classDecl.defs = classDecl.defs.append(createToBuilder(builderType));
             injected++;
         }
@@ -784,10 +796,14 @@ public class LombokStubInjector {
     }
 
     private boolean hasNestedClass(JCClassDecl classDecl, String name) {
+        return nestedClass(classDecl, name) != null;
+    }
+
+    private JCClassDecl nestedClass(JCClassDecl classDecl, String name) {
         for (var member : classDecl.defs) {
-            if (member instanceof JCClassDecl nested && nested.name.contentEquals(name)) return true;
+            if (member instanceof JCClassDecl nested && nested.name.contentEquals(name)) return nested;
         }
-        return false;
+        return null;
     }
 
     private JCMethodDecl createGetter(
