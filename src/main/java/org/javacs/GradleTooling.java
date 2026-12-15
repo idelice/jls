@@ -23,12 +23,12 @@ import java.util.logging.Logger;
  * Two-phase lazy Gradle resolution with per-module caching.
  *
  * <p>Phase 1 ({@link #resolveModuleGraph}) resolves project structure only (module paths,
- * source dirs, inter-module deps). Lightweight, typically &lt;5s.
+ * source dirs, inter-module deps).
  *
  * <p>Phase 2 ({@link #resolveClasspath}) resolves external classpath for specific modules
  * on demand. Cached per-module so only stale modules are re-resolved.
  *
- * <p>Cache location: {@code ~/.cache/jls/gradle/<project-fingerprint>/}
+ * <p>Cache location: {@code ~/.cache/jls/<project>-<path-hash>/<fingerprint>/}
  */
 public final class GradleTooling {
     private static final Logger LOG = Logger.getLogger("main");
@@ -41,26 +41,16 @@ public final class GradleTooling {
 
     private GradleTooling() {}
 
-    // =========================================================================
-    // Public API — Phase 2 result types
-    // =========================================================================
-
     public record ModuleClasspath(Map<String, ResolvedModule> modules) {
         public static final ModuleClasspath EMPTY = new ModuleClasspath(Map.of());
     }
 
     public record ResolvedModule(List<Path> externalClasspath, List<Path> testClasspath) {}
 
-    // =========================================================================
-    // Phase 1 — Module Graph (structure only, no classpath resolution)
-    // =========================================================================
-
-    /** Resolve module graph with default cache home (~/.cache). Backwards compat for single-arg callers. */
     public static ModuleGraph resolveModuleGraph(Path workspaceRoot) {
         return resolveModuleGraph(workspaceRoot, defaultCacheHome());
     }
 
-    /** Resolve module graph with explicit cache home. Used by InferConfig. */
     public static ModuleGraph resolveModuleGraph(Path workspaceRoot, Path cacheHome) {
         if (findSettingsGradle(workspaceRoot) == null) return ModuleGraph.EMPTY;
 
@@ -73,7 +63,6 @@ public final class GradleTooling {
         var cacheDir = cacheDir(cacheHome, workspaceRoot, fingerprint);
         var graphFile = cacheDir.resolve("graph.json");
 
-        // Check cache
         if (Files.exists(graphFile)) {
             var cached = loadGraphCache(graphFile);
             if (cached != null) {
@@ -97,16 +86,10 @@ public final class GradleTooling {
         }
     }
 
-    // =========================================================================
-    // Phase 2 — Per-module classpath resolution
-    // =========================================================================
-
-    /** Resolve classpath for specific modules with default cache home. */
     public static ModuleClasspath resolveClasspath(Path workspaceRoot, List<String> moduleProjectPaths) {
         return resolveClasspath(workspaceRoot, moduleProjectPaths, defaultCacheHome());
     }
 
-    /** Resolve classpath for specific modules with explicit cache home. */
     public static ModuleClasspath resolveClasspath(Path workspaceRoot, List<String> moduleProjectPaths, Path cacheHome) {
         if (moduleProjectPaths == null || moduleProjectPaths.isEmpty()) return ModuleClasspath.EMPTY;
         if (findSettingsGradle(workspaceRoot) == null) return ModuleClasspath.EMPTY;
@@ -120,7 +103,6 @@ public final class GradleTooling {
         var result = new LinkedHashMap<String, ResolvedModule>();
         var uncached = new ArrayList<String>();
 
-        // Check per-module cache
         for (var modulePath : moduleProjectPaths) {
             var moduleFile = modulesDir.resolve(modulePathHash(modulePath) + ".json");
             if (Files.exists(moduleFile)) {
@@ -137,12 +119,10 @@ public final class GradleTooling {
 
         if (uncached.isEmpty()) return new ModuleClasspath(Collections.unmodifiableMap(result));
 
-        // Resolve uncached modules
         LOG.info("[gradle] phase2 resolving " + uncached.size() + " modules");
         var started = Instant.now();
         try {
             var resolved = runPhase2(workspaceRoot, uncached);
-            // Save each resolved module to cache
             for (var entry : resolved.entrySet()) {
                 result.put(entry.getKey(), entry.getValue());
                 storeModuleCache(modulesDir, workspaceRoot, entry.getKey(), entry.getValue());
@@ -155,10 +135,6 @@ public final class GradleTooling {
 
         return new ModuleClasspath(Collections.unmodifiableMap(result));
     }
-
-    // =========================================================================
-    // Phase 1 — Gradle execution
-    // =========================================================================
 
     private static ModuleGraph runPhase1(Path workspaceRoot) throws IOException, InterruptedException {
         var gradle = findGradleExecutable(workspaceRoot);
@@ -211,10 +187,6 @@ public final class GradleTooling {
         }
     }
 
-    // =========================================================================
-    // Phase 2 — Gradle execution
-    // =========================================================================
-
     private static Map<String, ResolvedModule> runPhase2(Path workspaceRoot, List<String> modules)
             throws IOException, InterruptedException {
         var gradle = findGradleExecutable(workspaceRoot);
@@ -259,10 +231,6 @@ public final class GradleTooling {
         return result;
     }
 
-    // =========================================================================
-    // Gradle execution helper
-    // =========================================================================
-
     /**
      * Run Gradle and report failures. Results are read from files, so a non-zero exit is only a
      * signal: a build that fails late (for example on deprecation warnings) can still have written
@@ -295,10 +263,6 @@ public final class GradleTooling {
         return cause.replace('\n', ' ').replaceAll("\\s+", " ").trim();
     }
 
-    // =========================================================================
-    // Graph → ModuleGraph conversion
-    // =========================================================================
-
     private static ModuleGraph toModuleGraph(List<GraphModule> parsed) {
         if (parsed == null || parsed.isEmpty()) return ModuleGraph.EMPTY;
         var modules = new LinkedHashMap<String, ModuleGraph.ModuleInfo>();
@@ -321,10 +285,6 @@ public final class GradleTooling {
         }
         return new ModuleGraph(Collections.unmodifiableMap(modules));
     }
-
-    // =========================================================================
-    // Cache — Phase 1 (graph)
-    // =========================================================================
 
     private static ModuleGraph loadGraphCache(Path graphFile) {
         try (Reader reader = Files.newBufferedReader(graphFile)) {
@@ -366,17 +326,11 @@ public final class GradleTooling {
         }
     }
 
-    /** Try to load any stale graph cache for this workspace (different fingerprint). */
-    // =========================================================================
-    // Cache — Phase 2 (per-module)
-    // =========================================================================
-
     private static ResolvedModule loadModuleCache(Path moduleFile, Path workspaceRoot, String modulePath) {
         try (Reader reader = Files.newBufferedReader(moduleFile)) {
             var cached = GSON.fromJson(reader, CachedModule.class);
             if (cached == null) return null;
 
-            // Verify per-module fingerprint
             var currentFingerprint = computeModuleFingerprint(workspaceRoot, modulePath);
             if (currentFingerprint != null && !currentFingerprint.equals(cached.moduleFingerprint)) {
                 LOG.info("[gradle] phase2 module stale (fingerprint changed): " + modulePath);
@@ -411,49 +365,34 @@ public final class GradleTooling {
         }
     }
 
-    // =========================================================================
-    // Fingerprinting
-    // =========================================================================
-
     /** SHA-256 of concatenated build files: settings.gradle(.kts), all build.gradle(.kts), gradle.properties, libs.versions.toml. */
     private static String computeProjectFingerprint(Path workspaceRoot) {
-        try {
-            var digest = MessageDigest.getInstance("SHA-256");
-            digest.update("per-project-tasks-v3".getBytes(StandardCharsets.UTF_8));
+        var digest = sha256();
+        digest.update("per-project-tasks-v3".getBytes(StandardCharsets.UTF_8));
 
-            // settings.gradle(.kts) — walk up from workspaceRoot to find the Gradle project root
-            var settings = findSettingsGradle(workspaceRoot);
-            if (settings == null) return null;
-            var gradleRoot = settings.getParent();
-            digest.update(readFileBytes(settings));
+        var settings = findSettingsGradle(workspaceRoot);
+        if (settings == null) return null;
+        var gradleRoot = settings.getParent();
+        digest.update(readFileBytes(settings));
 
-            // All build.gradle(.kts) files recursively from Gradle root
-            var buildFiles = findBuildGradleFiles(gradleRoot);
-            // Sort for deterministic order
-            buildFiles.sort(Comparator.comparing(Path::toString));
-            for (var bf : buildFiles) {
-                digest.update(readFileBytes(bf));
-            }
-
-            // gradle.properties at Gradle root
-            var props = gradleRoot.resolve("gradle.properties");
-            if (Files.exists(props)) digest.update(readFileBytes(props));
-
-            // libs.versions.toml (version catalog)
-            var toml = gradleRoot.resolve("gradle").resolve("libs.versions.toml");
-            if (Files.exists(toml)) digest.update(readFileBytes(toml));
-
-            return hexString(digest.digest());
-        } catch (NoSuchAlgorithmException e) {
-            LOG.warning("[gradle] SHA-256 not available");
-            return null;
+        var buildFiles = findBuildGradleFiles(gradleRoot);
+        buildFiles.sort(Comparator.comparing(Path::toString));
+        for (var bf : buildFiles) {
+            digest.update(readFileBytes(bf));
         }
+
+        var props = gradleRoot.resolve("gradle.properties");
+        if (Files.exists(props)) digest.update(readFileBytes(props));
+
+        var toml = gradleRoot.resolve("gradle").resolve("libs.versions.toml");
+        if (Files.exists(toml)) digest.update(readFileBytes(toml));
+
+        return hexString(digest.digest());
     }
 
     /** SHA-256 of a specific module's build.gradle(.kts). */
     private static String computeModuleFingerprint(Path workspaceRoot, String modulePath) {
-        // Convert Gradle project path to filesystem path
-        // e.g. ":app" -> "app", ":lib:core" -> "lib/core"
+        // ":lib:core" -> "lib/core"
         var relativePath = modulePath.startsWith(":") ? modulePath.substring(1) : modulePath;
         relativePath = relativePath.replace(':', '/');
 
@@ -464,25 +403,14 @@ public final class GradleTooling {
             moduleDir = workspaceRoot.resolve(relativePath);
         }
 
-        // Find build.gradle or build.gradle.kts
         var buildFile = moduleDir.resolve("build.gradle");
         if (!Files.exists(buildFile)) {
             buildFile = moduleDir.resolve("build.gradle.kts");
         }
         if (!Files.exists(buildFile)) return null;
 
-        try {
-            var digest = MessageDigest.getInstance("SHA-256");
-            digest.update(readFileBytes(buildFile));
-            return hexString(digest.digest());
-        } catch (NoSuchAlgorithmException e) {
-            return null;
-        }
+        return hexString(sha256().digest(readFileBytes(buildFile)));
     }
-
-    // =========================================================================
-    // Helpers
-    // =========================================================================
 
     private static Path defaultCacheHome() {
         return Path.of(System.getProperty("user.home"), ".cache");
@@ -498,18 +426,19 @@ public final class GradleTooling {
     }
 
     private static String shortHash(String value) {
-        return java.util.UUID.nameUUIDFromBytes(value.getBytes(StandardCharsets.UTF_8))
+        return UUID.nameUUIDFromBytes(value.getBytes(StandardCharsets.UTF_8))
                 .toString().replace("-", "").substring(0, 8);
     }
 
     private static String modulePathHash(String modulePath) {
+        return hexString(sha256().digest(modulePath.getBytes(StandardCharsets.UTF_8))).substring(0, 16);
+    }
+
+    private static MessageDigest sha256() {
         try {
-            var digest = MessageDigest.getInstance("SHA-256");
-            digest.update(modulePath.getBytes(StandardCharsets.UTF_8));
-            return hexString(digest.digest()).substring(0, 16);
+            return MessageDigest.getInstance("SHA-256");
         } catch (NoSuchAlgorithmException e) {
-            // Fallback: sanitize the path
-            return modulePath.replace(':', '_').replace('/', '_');
+            throw new IllegalStateException(e);
         }
     }
 
@@ -622,10 +551,6 @@ public final class GradleTooling {
     private static String truncate(String s, int maxLen) {
         return s.length() <= maxLen ? s : s.substring(0, maxLen) + "...";
     }
-
-    // =========================================================================
-    // JSON DTOs for cache serialization
-    // =========================================================================
 
     /** Phase 1 output from Gradle init script (and disk cache format). */
     private static final class GraphOutput {

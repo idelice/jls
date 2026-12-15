@@ -1,17 +1,25 @@
 package org.javacs.completion;
 
+import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.time.Instant;
-import java.util.jar.JarFile;
+import java.util.jar.Manifest;
 import java.util.logging.Logger;
+import javax.tools.JavaFileObject;
+import javax.tools.StandardJavaFileManager;
+import javax.tools.StandardLocation;
+import javax.tools.ToolProvider;
 import org.javacs.resolve.TypeNames;
 import org.jetbrains.java.decompiler.api.Decompiler;
 import org.jetbrains.java.decompiler.main.extern.IFernflowerLogger;
@@ -22,22 +30,18 @@ public final class ExternalBinaryDecompiler {
     private static final Logger LOG = Logger.getLogger("main");
     private static final long STALE_CACHE_DAYS = 7;
 
-    private final Set<Path> classPathRoots;
+    private final List<Path> classPathRoots;
     private final String classPathFingerprint;
     private final ClassLoader classLoader;
 
     public ExternalBinaryDecompiler(Set<Path> classPathRoots, String classPathFingerprint, ClassLoader classLoader) {
-        this.classPathRoots = classPathRoots == null ? Set.of() : Set.copyOf(classPathRoots);
+        this.classPathRoots = classPathRoots == null ? List.of() : List.copyOf(classPathRoots);
         this.classPathFingerprint = classPathFingerprint == null ? "" : classPathFingerprint;
         this.classLoader = classLoader == null ? ExternalBinaryDecompiler.class.getClassLoader() : classLoader;
         pruneStaleCache();
     }
 
-    /**
-     * Deletes fingerprint-level subdirectories under jls-binary-decompiled and jls-binary-inputs
-     * that are older than STALE_CACHE_DAYS days. Skips the current session's fingerprint dir.
-     * Runs synchronously but is bounded: it only lists one level of subdirs per cache root.
-     */
+    /** Deletes other classpaths' decompile caches older than {@link #STALE_CACHE_DAYS}. */
     private void pruneStaleCache() {
         var tmp = Path.of(System.getProperty("java.io.tmpdir"));
         var cutoff = Instant.now().minus(STALE_CACHE_DAYS, ChronoUnit.DAYS);
@@ -64,7 +68,7 @@ public final class ExternalBinaryDecompiler {
 
     private static void deleteTree(Path root) throws IOException {
         try (var walk = Files.walk(root)) {
-            walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+            walk.sorted(Comparator.reverseOrder()).forEach(p -> {
                 try { Files.delete(p); } catch (IOException ignored) {}
             });
         }
@@ -74,41 +78,53 @@ public final class ExternalBinaryDecompiler {
         if (qualifiedName == null || qualifiedName.isBlank() || classPathRoots.isEmpty()) {
             return Optional.empty();
         }
-        var target = findBinaryTarget(qualifiedName);
-        if (target.isEmpty()) {
+        try (var fileManager = ToolProvider.getSystemJavaCompiler().getStandardFileManager(null, null, null)) {
+            fileManager.setLocationFromPaths(StandardLocation.CLASS_PATH, classPathRoots);
+            var topLevel = classPathTopLevel(fileManager, qualifiedName);
+            if (topLevel != null) return decompile(qualifiedName, topLevel, classPathInputs(fileManager, topLevel));
+        } catch (IOException | RuntimeException ex) {
+            LOG.fine(String.format("[external-binary] classpath lookup failed type=%s reason=%s",
+                    qualifiedName, ex.getClass().getSimpleName()));
             return Optional.empty();
         }
-        return decompile(target.get());
+        var jdkClass = jdkTopLevel(qualifiedName);
+        if (jdkClass == null) return Optional.empty();
+        try {
+            return decompile(qualifiedName, jdkClass.getName(), jdkInputs(jdkClass));
+        } catch (IOException ex) {
+            return Optional.empty();
+        }
     }
 
-    private Optional<Path> decompile(BinaryTarget target) {
-        var outputRoot = decompiledOutputRoot(target.topLevelQualifiedName());
-    
-        var outputFile = findGeneratedSource(outputRoot, TypeNames.simpleName(target.topLevelQualifiedName()) + ".java");
+    private Optional<Path> decompile(String requestedQualifiedName, String topLevelQualifiedName, Map<String, byte[]> classFiles) {
+        var outputRoot = decompiledOutputRoot(topLevelQualifiedName);
+        var fileName = TypeNames.simpleName(topLevelQualifiedName) + ".java";
+        var outputFile = findGeneratedSource(outputRoot, fileName);
         if (Files.isRegularFile(outputFile)) {
             return Optional.of(outputFile);
+        }
+        if (classFiles.isEmpty()) {
+            return Optional.empty();
         }
         var inputRoot =
                 Path.of(System.getProperty("java.io.tmpdir"))
                         .resolve("jls-binary-inputs")
                         .resolve(classPathFingerprint)
-                        .resolve(target.topLevelQualifiedName().replace('.', '/'));
+                        .resolve(topLevelQualifiedName.replace('.', '/'));
         try {
             Files.createDirectories(inputRoot);
             Files.createDirectories(outputRoot);
-            var inputs = materializeInputs(target, inputRoot);
-            if (inputs.isEmpty()) {
-                return Optional.empty();
-            }
+            var inputs = new ArrayList<Path>();
+            for (var entry : classFiles.entrySet()) inputs.add(copyToInputRoot(inputRoot, entry.getKey(), entry.getValue()));
             try (var saver = new SourceFileSaver(outputRoot)) {
                 var builder =
                         Decompiler.builder()
-                                .inputs(inputs.stream().map(Path::toFile).toArray(java.io.File[]::new))
+                                .inputs(inputs.stream().map(Path::toFile).toArray(File[]::new))
                                 .libraries(
                                         classPathRoots.stream()
                                                 .filter(Files::exists)
                                                 .map(Path::toFile)
-                                                .toArray(java.io.File[]::new))
+                                                .toArray(File[]::new))
                                 .output(saver)
                                 .logger(IFernflowerLogger.NO_OP)
                                 .option(IFernflowerPreferences.REMOVE_SYNTHETIC, "1")
@@ -120,92 +136,79 @@ public final class ExternalBinaryDecompiler {
                                 .option(IFernflowerPreferences.INDENT_STRING, "    ");
                 builder.build().decompile();
             }
-            var generated = findGeneratedSource(outputRoot, TypeNames.simpleName(target.topLevelQualifiedName()) + ".java");
+            var generated = findGeneratedSource(outputRoot, fileName);
             return Files.isRegularFile(generated) ? Optional.of(generated) : Optional.empty();
         } catch (IOException | RuntimeException ex) {
             LOG.fine(
                     String.format(
                             "[external-binary] vineflower miss type=%s reason=%s",
-                            target.requestedQualifiedName(),
+                            requestedQualifiedName,
                             ex.getClass().getSimpleName()));
             return Optional.empty();
         }
     }
 
-    private List<Path> materializeInputs(BinaryTarget target, Path inputRoot) throws IOException {
-        var files = new ArrayList<Path>();
-        var topLevelRelative = target.topLevelRelativePath();
-        var topLevelPrefix = topLevelRelative.substring(0, topLevelRelative.length() - ".class".length());
+    private static String classPathTopLevel(StandardJavaFileManager fileManager, String qualifiedName) throws IOException {
+        for (var binaryName : binaryNameCandidates(qualifiedName)) {
+            if (fileManager.getJavaFileForInput(StandardLocation.CLASS_PATH, binaryName, JavaFileObject.Kind.CLASS) == null) continue;
+            var dollar = binaryName.indexOf('$');
+            return dollar < 0 ? binaryName : binaryName.substring(0, dollar);
+        }
+        return null;
+    }
 
-        // Null root: JDK module class (jrt:/) not present in any classpath jar.
-        // Extract bytes via the classloader which can reach the module system.
-        if (target.root() == null) {
-            try (var is = classLoader.getResourceAsStream(topLevelRelative)) {
-                if (is == null) return List.of();
-                files.add(copyToInputRoot(inputRoot, topLevelRelative, is.readAllBytes()));
-            }
-            // Also pull declared inner classes so Vineflower can decompile them.
+    private static Map<String, byte[]> classPathInputs(StandardJavaFileManager fileManager, String topLevel) throws IOException {
+        var files = new LinkedHashMap<String, byte[]>();
+        var top = fileManager.getJavaFileForInput(StandardLocation.CLASS_PATH, topLevel, JavaFileObject.Kind.CLASS);
+        if (top == null) return files;
+        put(files, topLevel, top);
+        var dot = topLevel.lastIndexOf('.');
+        var pkg = dot < 0 ? "" : topLevel.substring(0, dot);
+        for (var file : fileManager.list(StandardLocation.CLASS_PATH, pkg, Set.of(JavaFileObject.Kind.CLASS), false)) {
+            var binaryName = fileManager.inferBinaryName(StandardLocation.CLASS_PATH, file);
+            if (binaryName.startsWith(topLevel + "$") && !files.containsKey(relativePath(binaryName))) put(files, binaryName, file);
+        }
+        return files;
+    }
+
+    private static void put(Map<String, byte[]> files, String binaryName, JavaFileObject file) throws IOException {
+        try (var in = file.openInputStream()) {
+            files.put(relativePath(binaryName), in.readAllBytes());
+        }
+    }
+
+    private static String relativePath(String binaryName) {
+        return binaryName.replace('.', '/') + ".class";
+    }
+
+    /** JDK classes are not on the project classpath. Named modules only, so JLS's own jars are excluded. */
+    private Class<?> jdkTopLevel(String qualifiedName) {
+        for (var binaryName : binaryNameCandidates(qualifiedName)) {
             try {
-                var topClass = Class.forName(target.topLevelQualifiedName(), false, classLoader);
-                for (var inner : topClass.getDeclaredClasses()) {
-                    var innerRelative = inner.getName().replace('.', '/') + ".class";
-                    try (var is = classLoader.getResourceAsStream(innerRelative)) {
-                        if (is != null) {
-                            files.add(copyToInputRoot(inputRoot, innerRelative, is.readAllBytes()));
-                        }
-                    }
+                var topLevel = Class.forName(binaryName, false, classLoader);
+                while (topLevel.getEnclosingClass() != null) {
+                    topLevel = topLevel.getEnclosingClass();
                 }
+                return topLevel.getModule().isNamed() ? topLevel : null;
             } catch (ClassNotFoundException | LinkageError ignored) {
             }
-            return files;
         }
+        return null;
+    }
 
-        if (Files.isDirectory(target.root())) {
-            var topLevelFile = target.root().resolve(topLevelRelative);
-            if (!Files.isRegularFile(topLevelFile)) {
-                return List.of();
-            }
-            var copiedTopLevel = copyToInputRoot(inputRoot, topLevelRelative, Files.readAllBytes(topLevelFile));
-            files.add(copiedTopLevel);
-            var classDir = topLevelFile.getParent();
-            if (classDir != null && Files.isDirectory(classDir)) {
-                var topLevelName = topLevelFile.getFileName().toString();
-                var innerPrefix = topLevelName.substring(0, topLevelName.length() - ".class".length()) + "$";
-                try (var stream = Files.list(classDir)) {
-                    for (var child : stream.toList()) {
-                        var fileName = child.getFileName().toString();
-                        if (!fileName.startsWith(innerPrefix) || !fileName.endsWith(".class")) {
-                            continue;
-                        }
-                        var relative = topLevelRelative.substring(0, topLevelRelative.lastIndexOf('/') + 1) + fileName;
-                        files.add(copyToInputRoot(inputRoot, relative, Files.readAllBytes(child)));
-                    }
-                }
-            }
-            return files;
+    private Map<String, byte[]> jdkInputs(Class<?> topLevel) throws IOException {
+        var files = new LinkedHashMap<String, byte[]>();
+        try (var in = classLoader.getResourceAsStream(relativePath(topLevel.getName()))) {
+            if (in == null) return files;
+            files.put(relativePath(topLevel.getName()), in.readAllBytes());
         }
-        if (!Files.isRegularFile(target.root())) {
-            return List.of();
-        }
-        try (var jar = new JarFile(target.root().toFile())) {
-            var entry = jar.getJarEntry(topLevelRelative);
-            if (entry == null) {
-                return List.of();
-            }
-            try (var in = jar.getInputStream(entry)) {
-                files.add(copyToInputRoot(inputRoot, topLevelRelative, in.readAllBytes()));
-            }
-            var entries = jar.entries();
-            while (entries.hasMoreElements()) {
-                var next = entries.nextElement();
-                var name = next.getName();
-                if (!name.startsWith(topLevelPrefix + "$") || !name.endsWith(".class")) {
-                    continue;
-                }
-                try (var in = jar.getInputStream(next)) {
-                    files.add(copyToInputRoot(inputRoot, name, in.readAllBytes()));
+        try {
+            for (var inner : topLevel.getDeclaredClasses()) {
+                try (var in = classLoader.getResourceAsStream(relativePath(inner.getName()))) {
+                    if (in != null) files.put(relativePath(inner.getName()), in.readAllBytes());
                 }
             }
+        } catch (LinkageError ignored) {
         }
         return files;
     }
@@ -238,75 +241,6 @@ public final class ExternalBinaryDecompiler {
         }
     }
 
-    private Optional<BinaryTarget> findBinaryTarget(String qualifiedName) {
-        for (var binaryName : binaryNameCandidates(qualifiedName)) {
-            var relative = binaryName.replace('.', '/') + ".class";
-            for (var root : classPathRoots) {
-                if (Files.isDirectory(root) && Files.isRegularFile(root.resolve(relative))) {
-                    return Optional.of(createTarget(qualifiedName, root, binaryName));
-                }
-                if (Files.isRegularFile(root)) {
-                    try (var jar = new JarFile(root.toFile())) {
-                        if (jar.getJarEntry(relative) != null) {
-                            return Optional.of(createTarget(qualifiedName, root, binaryName));
-                        }
-                    } catch (IOException ignored) {
-                    }
-                }
-            }
-        }
-        var reflective = resolveReflectiveTopLevel(qualifiedName);
-        if (reflective.isPresent()) {
-            var target = reflective.get();
-            for (var root : classPathRoots) {
-                if (Files.isDirectory(root) && Files.isRegularFile(root.resolve(target.topLevelRelativePath()))) {
-                    return Optional.of(target.withRoot(root));
-                }
-                if (Files.isRegularFile(root)) {
-                    try (var jar = new JarFile(root.toFile())) {
-                        if (jar.getJarEntry(target.topLevelRelativePath()) != null) {
-                            return Optional.of(target.withRoot(root));
-                        }
-                    } catch (IOException ignored) {
-                    }
-                }
-            }
-            // Not found in any classpath jar/dir (e.g. JDK module classes accessed via jrt:/).
-            // Return a null-root target; materializeInputs will load bytes via the classloader.
-            return reflective;
-        }
-        return Optional.empty();
-    }
-
-    private Optional<BinaryTarget> resolveReflectiveTopLevel(String qualifiedName) {
-        for (var binaryName : binaryNameCandidates(qualifiedName)) {
-            try {
-                var topLevel = Class.forName(binaryName, false, classLoader);
-                while (topLevel.getEnclosingClass() != null) {
-                    topLevel = topLevel.getEnclosingClass();
-                }
-                var topLevelBinaryName = topLevel.getName();
-                return Optional.of(
-                        new BinaryTarget(
-                                qualifiedName,
-                                null,
-                                topLevelBinaryName.replace('$', '.'),
-                                topLevelBinaryName.replace('.', '/') + ".class"));
-            } catch (ClassNotFoundException | LinkageError ignored) {
-            }
-        }
-        return Optional.empty();
-    }
-
-    private BinaryTarget createTarget(String requestedQualifiedName, Path root, String binaryName) {
-        var topLevelBinaryName = binaryName.contains("$") ? binaryName.substring(0, binaryName.indexOf('$')) : binaryName;
-        return new BinaryTarget(
-                requestedQualifiedName,
-                root,
-                topLevelBinaryName.replace('$', '.'),
-                topLevelBinaryName.replace('.', '/') + ".class");
-    }
-
     private static List<String> binaryNameCandidates(String qualifiedName) {
         var candidates = new ArrayList<String>();
         var seen = new LinkedHashSet<String>();
@@ -317,13 +251,6 @@ public final class ExternalBinaryDecompiler {
             candidate = dot < 0 ? null : candidate.substring(0, dot) + "$" + candidate.substring(dot + 1);
         }
         return candidates;
-    }
-
-    private record BinaryTarget(
-            String requestedQualifiedName, Path root, String topLevelQualifiedName, String topLevelRelativePath) {
-        BinaryTarget withRoot(Path resolvedRoot) {
-            return new BinaryTarget(requestedQualifiedName, resolvedRoot, topLevelQualifiedName, topLevelRelativePath);
-        }
     }
 
     private static final class SourceFileSaver implements IResultSaver {
@@ -350,7 +277,7 @@ public final class ExternalBinaryDecompiler {
         }
 
         @Override
-        public void createArchive(String path, String archiveName, java.util.jar.Manifest manifest) {}
+        public void createArchive(String path, String archiveName, Manifest manifest) {}
 
         @Override
         public void saveDirEntry(String path, String archiveName, String entryName) {}

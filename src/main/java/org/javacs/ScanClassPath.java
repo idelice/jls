@@ -142,8 +142,7 @@ public class ScanClassPath {
                         classes.add(qualifiedName);
                     }
                 }
-            } catch (IOException e) {
-                // LOG.log(Level.WARNING, "Failed indexing module " + m + "(" + e.getMessage() + ")");
+            } catch (IOException ignored) {
             }
         }
 
@@ -226,8 +225,7 @@ public class ScanClassPath {
                         } catch (URISyntaxException e) {
                             scan(Path.of(url.getPath()), classes, seen);
                         }
-                    } catch (MalformedURLException e) {
-                        // skip
+                    } catch (MalformedURLException ignored) {
                     }
                 }
                 jar.stream().filter(e -> !e.isDirectory()).forEach(e -> addClass(classes, e.getName()));
