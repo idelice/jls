@@ -24,6 +24,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -606,17 +607,7 @@ public class WorkspaceTypeIndex {
      *
      * <p>Record component accessors are synthesized from the parse tree without attribution.
      * Lombok members are read from the same injected AST used by the compiler.
-     */
-    public static WorkspaceTypeIndex fromParseTrees(Iterable<ParseTask> parseTasks) {
-        return fromParseTrees(parseTasks, __ -> false);
-    }
-
-    public static WorkspaceTypeIndex fromParseTrees(
-            Iterable<ParseTask> parseTasks, Predicate<String> knownType) {
-        return fromParseTrees(parseTasks, (__, name) -> knownType.test(name), (__, ___) -> true, null);
-    }
-
-    /**
+     *
      * @param parseTasks iterated once and never retained: pass a lazy sequence so only one syntax
      *     tree is alive at a time. Materialising every tree first exhausts the heap on a large
      *     module closure.
@@ -753,9 +744,10 @@ public class WorkspaceTypeIndex {
                     typeDirectMembers.put(qualified, seen);
                     var enclosingIsInterface = tree.getKind() == Tree.Kind.INTERFACE
                             || tree.getKind() == Tree.Kind.ANNOTATION_TYPE;
+                    var accessorFields = hasGeneratedMember(tree) ? generatedAccessorFields(tree, root) : Map.<String, String>of();
                     for (var member : tree.getMembers()) {
                         if (member instanceof MethodTree method) {
-                            addParseTreeMethod(qualified, method, seen, tree, root, isGeneratedClass(tree));
+                            addParseTreeMethod(qualified, method, seen, tree, accessorFields, isGeneratedClass(tree));
                         } else if (member instanceof VariableTree variable) {
                             addParseTreeField(
                                     qualified,
@@ -1023,7 +1015,7 @@ public class WorkspaceTypeIndex {
             MethodTree method,
             Map<String, IndexedMember> seen,
             ClassTree declaration,
-            CompilationUnitTree root,
+            Map<String, String> accessorFields,
             boolean enclosingIsGenerated) {
         var name = method.getName() == null ? null : method.getName().toString();
         if (name == null || name.isBlank()) return;
@@ -1092,7 +1084,7 @@ public class WorkspaceTypeIndex {
         var declarationOwnerType = (String) null;
         var targetDeclarationKey = (String) null;
         if (generated && !isConstructor && !enclosingIsGenerated && !returnsGeneratedBuilder) {
-            var accessorField = generatedAccessorFieldName(name, declaration, root);
+            var accessorField = accessorFields.get(name);
             if (accessorField != null) {
                 backingFieldName = accessorField;
                 logicalKey = IndexedMember.canonicalKey(
@@ -1147,8 +1139,16 @@ public class WorkspaceTypeIndex {
         return false;
     }
 
-    private static String generatedAccessorFieldName(
-            String methodName, ClassTree declaration, CompilationUnitTree root) {
+    private static boolean hasGeneratedMember(ClassTree declaration) {
+        for (var member : declaration.getMembers()) {
+            if (member instanceof JCMethodDecl method && (method.mods.flags & Flags.GENERATED_MEMBER) != 0) return true;
+        }
+        return false;
+    }
+
+    /** Generated accessor name to backing field, first field wins. Built once per class. */
+    private static Map<String, String> generatedAccessorFields(ClassTree declaration, CompilationUnitTree root) {
+        var fields = new HashMap<String, String>();
         for (var member : declaration.getMembers()) {
             if (!(member instanceof VariableTree field)
                     || field.getName() == null
@@ -1165,12 +1165,11 @@ public class WorkspaceTypeIndex {
                     root, declaration.getModifiers(), field.getModifiers(), fieldName, fieldType);
             if (accessorInfo.isPresent()) {
                 var info = accessorInfo.get();
-                if (methodName.equals(info.getterName()) || methodName.equals(info.setterName())) {
-                    return fieldName;
-                }
+                if (info.getterName() != null) fields.putIfAbsent(info.getterName(), fieldName);
+                if (info.setterName() != null) fields.putIfAbsent(info.setterName(), fieldName);
             }
         }
-        return null;
+        return fields;
     }
 
     /**

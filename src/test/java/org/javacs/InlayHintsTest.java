@@ -78,7 +78,7 @@ public class InlayHintsTest {
         var parseTasks = List.of(
                 compiler.parse(workspaceRoot.resolve("pkg/MyRecord.java")),
                 compiler.parse(workspaceRoot.resolve("pkg/MyClass.java")));
-        var wsIndex = WorkspaceTypeIndex.fromParseTrees(parseTasks);
+        var wsIndex = WorkspaceTypeIndex.fromParseTrees(parseTasks, (source, name) -> false, (declaration, source) -> true, null);
 
         var provider = new InlayHintProvider(compiler, wsIndex);
         var wholeFile = new Range(new Position(0, 0), new Position(100, 0));
@@ -94,7 +94,7 @@ public class InlayHintsTest {
         var parseTasks = List.of(
                 compiler.parse(workspaceRoot.resolve("pkg/MyRecord.java")),
                 compiler.parse(workspaceRoot.resolve("pkg/MyClass.java")));
-        var wsIndex = WorkspaceTypeIndex.fromParseTrees(parseTasks);
+        var wsIndex = WorkspaceTypeIndex.fromParseTrees(parseTasks, (source, name) -> false, (declaration, source) -> true, null);
 
         var provider = new InlayHintProvider(compiler, wsIndex);
         var wholeFile = new Range(new Position(0, 0), new Position(100, 0));

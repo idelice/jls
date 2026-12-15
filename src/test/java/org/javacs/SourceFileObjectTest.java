@@ -52,8 +52,8 @@ public class SourceFileObjectTest {
         var first = Parser.parseJavaFileObject(new SourceFileObject(file, initial, fixedTime, 1));
         var second = Parser.parseJavaFileObject(new SourceFileObject(file, updated, fixedTime, 2));
 
-        assertThat(first.contents, is(initial));
-        assertThat(second.contents, is(updated));
+        assertThat(first.root.toString().contains("\"Hello world!\""), is(true));
+        assertThat(second.root.toString().contains("\"Hello world 2!\""), is(true));
     }
 
     @Test
