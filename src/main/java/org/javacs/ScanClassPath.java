@@ -128,21 +128,31 @@ public class ScanClassPath {
         var started = Instant.now();
 
         var classes = new HashSet<String>();
-        var fs = FileSystems.getFileSystem(URI.create("jrt:/"));
-        for (var m : JDK_MODULES) {
-            var moduleRoot = fs.getPath(String.format("/modules/%s/", m));
-            try (var stream = Files.walk(moduleRoot)) {
-                var it = stream.iterator();
-                while (it.hasNext()) {
-                    var classFile = it.next();
-                    var relative = moduleRoot.relativize(classFile).toString();
-                    if (relative.endsWith(".class") && !relative.contains("$")) {
-                        var trim = relative.substring(0, relative.length() - ".class".length());
-                        var qualifiedName = trim.replace(File.separatorChar, '.');
-                        classes.add(qualifiedName);
+        var jdkImage = openJdkImage(javaHome);
+        var fs = jdkImage != null ? jdkImage : FileSystems.getFileSystem(URI.create("jrt:/"));
+        try {
+            for (var m : JDK_MODULES) {
+                var moduleRoot = fs.getPath(String.format("/modules/%s/", m));
+                try (var stream = Files.walk(moduleRoot)) {
+                    var it = stream.iterator();
+                    while (it.hasNext()) {
+                        var classFile = it.next();
+                        var relative = moduleRoot.relativize(classFile).toString();
+                        if (relative.endsWith(".class") && !relative.contains("$")) {
+                            var trim = relative.substring(0, relative.length() - ".class".length());
+                            var qualifiedName = trim.replace(File.separatorChar, '.');
+                            classes.add(qualifiedName);
+                        }
                     }
+                } catch (IOException ignored) {
                 }
-            } catch (IOException ignored) {
+            }
+        } finally {
+            if (jdkImage != null) {
+                try {
+                    jdkImage.close();
+                } catch (IOException ignored) {
+                }
             }
         }
 
@@ -154,6 +164,15 @@ public class ScanClassPath {
         var immutable = Set.copyOf(classes);
         JDK_TOP_LEVEL_CLASSES_CACHE.put(javaHome, immutable);
         return immutable;
+    }
+
+    private static FileSystem openJdkImage(Path javaHome) {
+        try {
+            return FileSystems.newFileSystem(URI.create("jrt:/"), Map.of("java.home", javaHome.toString()));
+        } catch (IOException | RuntimeException e) {
+            LOG.info("No JDK module image at " + javaHome + ", scanning the bundled runtime: " + e.getMessage());
+            return null;
+        }
     }
 
     public static Set<String> classPathTopLevelClasses(Set<Path> classPath) {
