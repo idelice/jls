@@ -106,31 +106,46 @@ public final class SourceDependencies extends AbstractMavenLifecycleParticipant 
     }
 
     private static List<String> compilerArgs(MavenProject project) {
-        String release = prop(project, "maven.compiler.release");
+        List<String> args = new ArrayList<>(levelArgs(project));
+        Xpp3Dom list = pluginChild(project, "compilerArgs");
+        Xpp3Dom[] items = list == null ? new Xpp3Dom[0] : list.getChildren();
+        for (int i = 0; i < items.length; i++) {
+            String arg = nz(items[i].getValue()).trim();
+            if (arg.equals("--add-exports") && i + 1 < items.length) {
+                args.add(arg);
+                args.add(nz(items[++i].getValue()).trim());
+            } else if (arg.startsWith("--add-exports=")) {
+                args.add("--add-exports");
+                args.add(arg.substring("--add-exports=".length()));
+            }
+        }
+        return args;
+    }
+
+    private static List<String> levelArgs(MavenProject project) {
+        String release = parameter(project, "release", "maven.compiler.release");
         if (set(release)) return Arrays.asList("--release", release);
-        String pluginRelease = pluginValue(project, "release");
-        if (set(pluginRelease)) return Arrays.asList("--release", pluginRelease);
-        String source = prop(project, "maven.compiler.source");
-        String target = prop(project, "maven.compiler.target");
+        String source = parameter(project, "source", "maven.compiler.source");
+        String target = parameter(project, "target", "maven.compiler.target");
         if (set(source) && set(target)) return Arrays.asList("-source", source, "-target", target);
-        String pluginSource = pluginValue(project, "source");
-        String pluginTarget = pluginValue(project, "target");
-        if (set(pluginSource) && set(pluginTarget)) return Arrays.asList("-source", pluginSource, "-target", pluginTarget);
         return Collections.emptyList();
+    }
+
+    /** As in Maven, the plugin's element wins over the property, and an empty element clears it. */
+    private static String parameter(MavenProject project, String name, String property) {
+        Xpp3Dom child = pluginChild(project, name);
+        return child != null ? nz(child.getValue()).trim() : prop(project, property);
     }
 
     private static String prop(MavenProject project, String name) {
         return project.getProperties() == null ? null : project.getProperties().getProperty(name);
     }
 
-    private static String pluginValue(MavenProject project, String name) {
+    private static Xpp3Dom pluginChild(MavenProject project, String name) {
         if (project.getBuild() == null || project.getBuild().getPlugins() == null) return null;
         for (Plugin p : project.getBuild().getPlugins()) {
-            if ("maven-compiler-plugin".equals(p.getArtifactId())
-                    && p.getConfiguration() instanceof Xpp3Dom) {
-                Xpp3Dom dom = (Xpp3Dom) p.getConfiguration();
-                Xpp3Dom c = dom.getChild(name);
-                if (c != null && c.getValue() != null) return c.getValue().trim();
+            if ("maven-compiler-plugin".equals(p.getArtifactId()) && p.getConfiguration() instanceof Xpp3Dom) {
+                return ((Xpp3Dom) p.getConfiguration()).getChild(name);
             }
         }
         return null;

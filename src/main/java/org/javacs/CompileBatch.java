@@ -29,7 +29,7 @@ public final class CompileBatch implements AutoCloseable {
         if (files.isEmpty()) throw new IllegalArgumentException("No source files to analyze");
         parent.prepareFileManager();
         borrow = parent.compiler.borrow(parent.fileManager, diagnostics::add,
-                options(parent.classPath, parent.addExports, parent.extraArgs), files);
+                options(parent.classPath, parent.addExports, parent.extraArgs, parent.release), files);
         task = borrow.task;
         trees = Trees.instance(task);
         elements = task.getElements();
@@ -85,11 +85,12 @@ public final class CompileBatch implements AutoCloseable {
         borrow.close();
     }
 
-    static List<String> options(Set<Path> classPath, Set<String> addExports, List<String> extraArgs) {
+    static List<String> options(Set<Path> classPath, Set<String> addExports, List<String> extraArgs, int release) {
         var list = new ArrayList<String>();
 
         Collections.addAll(list, "-classpath", joinPath(classPath));
-        if (!targetsJava8OrEarlier(extraArgs)) {
+        var level = JavaCompilerService.javaLevel(extraArgs);
+        if (level <= 0 || level > 8) {
             Collections.addAll(list, "--add-modules", "ALL-MODULE-PATH");
         }
 
@@ -109,8 +110,7 @@ public final class CompileBatch implements AutoCloseable {
                 "-Xlint:static");
         list.addAll(analysisArguments(extraArgs));
         // javac rejects --add-exports for system modules together with --release.
-        var release = extraArgs.stream().anyMatch(arg -> arg.equals("--release") || arg.startsWith("--release="));
-        if (!release) {
+        if (release <= 0) {
             for (var export : new TreeSet<>(addExports)) {
                 list.add("--add-exports");
                 list.add(export + "=ALL-UNNAMED");
@@ -126,22 +126,6 @@ public final class CompileBatch implements AutoCloseable {
                 .map(Path::toString)
                 .sorted()
                 .collect(Collectors.joining(File.pathSeparator));
-    }
-
-    private static boolean targetsJava8OrEarlier(List<String> extraArgs) {
-        for (int i = 0; i < extraArgs.size() - 1; i++) {
-            var arg = extraArgs.get(i);
-            if (!"--release".equals(arg) && !"-source".equals(arg) && !"-target".equals(arg)) continue;
-            var level = parseJavaLevel(extraArgs.get(i + 1));
-            if (level > 0) return level <= 8;
-        }
-        return false;
-    }
-
-    private static int parseJavaLevel(String value) {
-        if (value == null || value.isBlank()) return -1;
-        if (value.startsWith("1.")) value = value.substring(2);
-        try { return Integer.parseInt(value); } catch (NumberFormatException e) { return -1; }
     }
 
     /** Discard build-only options so settings cannot enable processors or class emission. */

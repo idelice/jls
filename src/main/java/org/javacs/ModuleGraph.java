@@ -28,6 +28,12 @@ public record ModuleGraph(Map<String, ModuleInfo> modules) {
             String coordinates) {
         public boolean isTestSource(Path file) { return testSourceDirs.stream().anyMatch(file::startsWith); }
 
+        public List<String> javacArgs() {
+            if (!compilerArgs.isEmpty()) return compilerArgs;
+            if (sourceCompatibility == null || sourceCompatibility.isBlank()) return List.of();
+            return List.of("--release", sourceCompatibility.replaceFirst("^1\\.", ""));
+        }
+
         public List<Path> sources(boolean includeTests) {
             return includeTests ? sourceDirs : sourceDirs.stream().filter(dir -> !testSourceDirs.contains(dir)).toList();
         }

@@ -26,7 +26,7 @@ import org.w3c.dom.NodeList;
 public final class MavenTooling {
     private static final Logger LOG = Logger.getLogger("main");
     private static final Gson GSON = new GsonBuilder().disableHtmlEscaping().create();
-    private static final int CACHE_VERSION = 12;
+    private static final int CACHE_VERSION = 13;
     private static final String GRAPH_FILE = "graph.properties";
     private static final String STAMP_FILE = "stamp.json";
 
@@ -204,7 +204,6 @@ public final class MavenTooling {
             var out = property(properties, key + ".out");
             var testOut = property(properties, key + ".testout");
             var compilerArgs = stringsFrom(properties, key + ".compilerArg.");
-            var sourceCompatibility = compilerArgs.size() < 2 ? null : compilerArgs.get(1);
             var mainDeps = new ArrayList<String>();
             var testDeps = new ArrayList<String>();
             for (var dep : stringsFrom(properties, key + ".dep.")) {
@@ -224,7 +223,7 @@ public final class MavenTooling {
                     List.of(),
                     List.copyOf(mainDeps.stream().distinct().toList()),
                     List.copyOf(testDeps.stream().distinct().toList()),
-                    sourceCompatibility,
+                    null,
                     List.copyOf(compilerArgs),
                     property(properties, key + ".artifactId"),
                     property(properties, key + ".groupId") + ":"

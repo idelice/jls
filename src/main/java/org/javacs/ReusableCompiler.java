@@ -89,10 +89,6 @@ final class ReusableCompiler {
         }
     }
 
-    boolean isWarm() {
-        return context != null;
-    }
-
     void discard() {
         discard("owner_request");
     }

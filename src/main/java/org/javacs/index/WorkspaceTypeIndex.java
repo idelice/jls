@@ -582,19 +582,6 @@ public class WorkspaceTypeIndex {
         return TypeNames.resolveSimpleName(raw, root, typesByQualifiedName::containsKey);
     }
 
-    private static Optional<String> staticImportOwnerType(String imported, String memberName) {
-        if (imported == null || imported.isBlank()) {
-            return Optional.empty();
-        }
-        if (imported.endsWith(".*")) {
-            return Optional.of(imported.substring(0, imported.length() - 2));
-        }
-        if (!imported.endsWith("." + memberName)) {
-            return Optional.empty();
-        }
-        return Optional.of(imported.substring(0, imported.length() - memberName.length() - 1));
-    }
-
     /**
      * Build a workspace type index from parse trees only, without attribution.
      *

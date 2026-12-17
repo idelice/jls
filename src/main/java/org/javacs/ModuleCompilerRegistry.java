@@ -172,13 +172,7 @@ final class ModuleCompilerRegistry implements AutoCloseable {
 
     private List<String> compilerArguments(ModuleGraph.ModuleInfo module) {
         var args = new ArrayList<>(server.settings.extraCompilerArgs());
-        if (!JavaLanguageServer.hasExplicitJavaLevelOverride(args)) {
-            if (!module.compilerArgs().isEmpty()) args.addAll(module.compilerArgs());
-            else if (module.sourceCompatibility() != null) {
-                args.add("--release");
-                args.add(module.sourceCompatibility().replaceFirst("^1\\.", ""));
-            }
-        }
+        if (JavaCompilerService.javaLevel(args) <= 0) args.addAll(module.javacArgs());
         return args;
     }
 

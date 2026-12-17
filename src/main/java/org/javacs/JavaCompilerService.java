@@ -1,6 +1,7 @@
 package org.javacs;
 
 import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
@@ -15,6 +16,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Predicate;
 import java.util.logging.Logger;
 import java.util.regex.Pattern;
+import java.util.stream.Stream;
 import java.util.stream.Collectors;
 import javax.tools.JavaFileObject;
 import javax.tools.StandardLocation;
@@ -27,6 +29,7 @@ class JavaCompilerService implements CompilerProvider, AutoCloseable {
     final Set<Path> docPath;
     final Set<String> addExports;
     final List<String> extraArgs;
+    final int release;
     final ReusableCompiler compiler = new ReusableCompiler();
     final Set<String> jdkClasses, classPathClasses;
     final boolean lombokPresentOnClasspath;
@@ -41,14 +44,67 @@ class JavaCompilerService implements CompilerProvider, AutoCloseable {
         this.classPath = new LinkedHashSet<>(classPath);
         this.docPath = Set.copyOf(docPath);
         this.addExports = Set.copyOf(addExports);
-        this.extraArgs = List.copyOf(extraArgs);
-        this.jdkClasses = ScanClassPath.jdkTopLevelClasses();
+        this.extraArgs = List.copyOf(javacArgs(extraArgs, this.addExports));
+        this.release = value(this.extraArgs, "--release");
+        this.jdkClasses = ScanClassPath.jdkTopLevelClasses(release);
         this.classPathClasses = ScanClassPath.classPathTopLevelClasses(classPath);
         this.lombokPresentOnClasspath = lombokPresentOnClasspath(classPath);
         this.fileManager = new SourceFileManager(this::ownsSourceType);
         var knownSourceRoots = FileStore.sourceRoots();
         setSourceRoots(knownSourceRoots);
         this.docsFileManager = new Docs(docPath).createFileManager();
+    }
+
+    /** Value of {@code flag value} or {@code flag=value} as a Java level ("1.8" is 8), or -1. */
+    private static int value(List<String> args, String flag) {
+        for (var i = 0; i < args.size(); i++) {
+            var arg = args.get(i);
+            var value = arg.equals(flag) && i + 1 < args.size() ? args.get(i + 1)
+                    : arg.startsWith(flag + "=") ? arg.substring(flag.length() + 1) : null;
+            if (value == null) continue;
+            try {
+                return Integer.parseInt(value.replaceFirst("^1\\.", ""));
+            } catch (NumberFormatException e) {
+                return -1;
+            }
+        }
+        return -1;
+    }
+
+    /** The Java level the args select: --release, else -source, else -target; -1 if none. */
+    static int javaLevel(List<String> args) {
+        return Stream.of("--release", "-source", "-target").mapToInt(flag -> value(args, flag)).filter(n -> n > 0)
+                .findFirst().orElse(-1);
+    }
+
+    /**
+     * Turns raw javac args into the ones used for analysis. Equal -source and -target mean the project's API is
+     * that release, unless JDK exports are configured, which javac forbids with --release. Otherwise, without
+     * --release or --system, javac compiles against JLS's own trimmed runtime, which lacks modules such as
+     * java.net.http, so use the user's JDK as their own build would.
+     */
+    static List<String> javacArgs(Collection<String> args, Set<String> addExports) {
+        var list = new ArrayList<>(args);
+        if (list.stream().anyMatch(arg -> arg.startsWith("--release") || arg.startsWith("--system"))) return list;
+        var exports = !addExports.isEmpty() || list.stream().anyMatch(arg -> arg.startsWith("--add-exports"));
+        var source = value(list, "-source");
+        if (source >= 8 && source <= Runtime.version().feature() && source == value(list, "-target") && !exports) {
+            var result = new ArrayList<String>();
+            for (var i = 0; i < list.size(); i++) {
+                if (list.get(i).equals("-source") || list.get(i).equals("-target")) i++;
+                else result.add(list.get(i));
+            }
+            result.add("--release");
+            result.add(Integer.toString(source));
+            return result;
+        }
+        var level = javaLevel(list);
+        var javaHome = JavaHomeHelper.javaHome();
+        if ((level > 0 && level <= 8) || javaHome.toString().isEmpty()
+                || !Files.exists(javaHome.resolve("lib").resolve("modules"))) return list;
+        list.add("--system");
+        list.add(javaHome.toString());
+        return list;
     }
 
     // Convenience constructor for tests
@@ -308,14 +364,14 @@ class JavaCompilerService implements CompilerProvider, AutoCloseable {
         var cached = jdkSourceCache.get(className);
         if (cached != null) return cached;
         try {
-            for (var module : ScanClassPath.JDK_MODULES) {
-                var moduleLocation = docsFileManager.getLocationForModule(StandardLocation.MODULE_SOURCE_PATH, module);
-                if (moduleLocation == null) continue;
-                var found = docsFileManager.getJavaFileForInput(moduleLocation, className, JavaFileObject.Kind.SOURCE);
-                if (found != null) {
-                    var result = Optional.of(found);
-                    jdkSourceCache.put(className, result);
-                    return result;
+            for (var modules : docsFileManager.listLocationsForModules(StandardLocation.MODULE_SOURCE_PATH)) {
+                for (var moduleLocation : modules) {
+                    var found = docsFileManager.getJavaFileForInput(moduleLocation, className, JavaFileObject.Kind.SOURCE);
+                    if (found != null) {
+                        var result = Optional.of(found);
+                        jdkSourceCache.put(className, result);
+                        return result;
+                    }
                 }
             }
         } catch (IOException e) {

@@ -248,18 +248,16 @@ class JavaLanguageServer extends LanguageServer {
     }
 
     private InferConfig.CompilerArgs selectCompilerArgs(List<String> userExtraArgs, InferConfig infer) {
-        if (hasExplicitJavaLevelOverride(userExtraArgs)) {
+        if (JavaCompilerService.javaLevel(userExtraArgs) > 0) {
             return new InferConfig.CompilerArgs(userExtraArgs, "user", false);
         }
-        // Gradle: use the active module's source compatibility
+        // Gradle/Maven: use the active module's javac args
         if (moduleGraph != ModuleGraph.EMPTY) {
             var activeModule = moduleGraph.moduleForFile(workspaceRoot);
-            if (activeModule.isPresent() && activeModule.get().sourceCompatibility() != null
-                    && !activeModule.get().sourceCompatibility().isBlank()) {
+            if (activeModule.isPresent() && !activeModule.get().javacArgs().isEmpty()) {
                 var merged = new ArrayList<String>(userExtraArgs);
-                merged.add("--release");
-                merged.add(activeModule.get().sourceCompatibility());
-                return new InferConfig.CompilerArgs(merged, "gradle:" + activeModule.get().sourceCompatibility(), false);
+                merged.addAll(activeModule.get().javacArgs());
+                return new InferConfig.CompilerArgs(merged, "module", false);
             }
         }
         if (infer.buildSystem() != InferConfig.BuildSystem.MAVEN) {
@@ -279,16 +277,6 @@ class JavaLanguageServer extends LanguageServer {
         var merged = new ArrayList<String>(userExtraArgs);
         merged.addAll(inferred.args());
         return new InferConfig.CompilerArgs(merged, inferred.source(), false);
-    }
-
-    static boolean hasExplicitJavaLevelOverride(List<String> extraArgs) {
-        for (var i = 0; i < extraArgs.size(); i++) {
-            var arg = extraArgs.get(i);
-            if ("--release".equals(arg) || arg.startsWith("--release=") || "-source".equals(arg) || "-target".equals(arg)) {
-                return true;
-            }
-        }
-        return false;
     }
 
     private void notifyUser(String key, String message, int type) {

@@ -22,101 +22,55 @@ import java.util.logging.Logger;
 public class ScanClassPath {
     private static final Map<Path, Set<String>> JDK_TOP_LEVEL_CLASSES_CACHE = new ConcurrentHashMap<>();
     private static final Map<Path, Set<String>> CLASS_PATH_TOP_LEVEL_CLASSES_CACHE = new ConcurrentHashMap<>();
+    private static final Map<Integer, Set<String>> RELEASE_TOP_LEVEL_CLASSES_CACHE = new ConcurrentHashMap<>();
 
-    // TODO delete this and implement findPublicTypeDeclarationInJdk some other way
-    /** All exported modules that are present in JDK 10 or 11 */
-    static String[] JDK_MODULES = {
-        "java.activation",
-        "java.base",
-        "java.compiler",
-        "java.corba",
-        "java.datatransfer",
-        "java.desktop",
-        "java.instrument",
-        "java.jnlp",
-        "java.logging",
-        "java.management",
-        "java.management.rmi",
-        "java.naming",
-        "java.net.http",
-        "java.prefs",
-        "java.rmi",
-        "java.scripting",
-        "java.se",
-        "java.se.ee",
-        "java.security.jgss",
-        "java.security.sasl",
-        "java.smartcardio",
-        "java.sql",
-        "java.sql.rowset",
-        "java.transaction",
-        "java.transaction.xa",
-        "java.xml",
-        "java.xml.bind",
-        "java.xml.crypto",
-        "java.xml.ws",
-        "java.xml.ws.annotation",
-        "javafx.base",
-        "javafx.controls",
-        "javafx.fxml",
-        "javafx.graphics",
-        "javafx.media",
-        "javafx.swing",
-        "javafx.web",
-        "jdk.accessibility",
-        "jdk.aot",
-        "jdk.attach",
-        "jdk.charsets",
-        "jdk.compiler",
-        "jdk.crypto.cryptoki",
-        "jdk.crypto.ec",
-        "jdk.dynalink",
-        "jdk.editpad",
-        "jdk.hotspot.agent",
-        "jdk.httpserver",
-        "jdk.incubator.httpclient",
-        "jdk.internal.ed",
-        "jdk.internal.jvmstat",
-        "jdk.internal.le",
-        "jdk.internal.opt",
-        "jdk.internal.vm.ci",
-        "jdk.internal.vm.compiler",
-        "jdk.internal.vm.compiler.management",
-        "jdk.jartool",
-        "jdk.javadoc",
-        "jdk.jcmd",
-        "jdk.jconsole",
-        "jdk.jdeps",
-        "jdk.jdi",
-        "jdk.jdwp.agent",
-        "jdk.jfr",
-        "jdk.jlink",
-        "jdk.jshell",
-        "jdk.jsobject",
-        "jdk.jstatd",
-        "jdk.localedata",
-        "jdk.management",
-        "jdk.management.agent",
-        "jdk.management.cmm",
-        "jdk.management.jfr",
-        "jdk.management.resource",
-        "jdk.naming.dns",
-        "jdk.naming.rmi",
-        "jdk.net",
-        "jdk.pack",
-        "jdk.packager.services",
-        "jdk.rmic",
-        "jdk.scripting.nashorn",
-        "jdk.scripting.nashorn.shell",
-        "jdk.sctp",
-        "jdk.security.auth",
-        "jdk.security.jgss",
-        "jdk.snmp",
-        "jdk.unsupported",
-        "jdk.unsupported.desktop",
-        "jdk.xml.dom",
-        "jdk.zipfs",
-    };
+    /**
+     * The JDK type names a project can use. With {@code --release N} below the running Java, that is the
+     * API javac itself exposes for N, which is not the JDK that happens to be installed.
+     */
+    public static Set<String> jdkTopLevelClasses(int release) {
+        if (release > 0 && release < Runtime.version().feature()) {
+            var api = RELEASE_TOP_LEVEL_CLASSES_CACHE.computeIfAbsent(release, ScanClassPath::scanReleaseApi);
+            if (!api.isEmpty()) return api;
+        }
+        return jdkTopLevelClasses();
+    }
+
+    /** Reads the same {@code lib/ct.sym} sections javac reads for {@code --release}; empty if unavailable. */
+    private static Set<String> scanReleaseApi(int release) {
+        var ctSym = Path.of(System.getProperty("java.home"), "lib", "ct.sym");
+        if (!Files.exists(ctSym)) return Set.of();
+        var version = Integer.toString(release, Character.MAX_RADIX).toUpperCase();
+        var started = Instant.now();
+        var classes = new HashSet<String>();
+        try (var fs = FileSystems.newFileSystem(ctSym, (ClassLoader) null);
+                var sections = Files.newDirectoryStream(fs.getRootDirectories().iterator().next())) {
+            for (var section : sections) {
+                var name = section.getFileName().toString();
+                if (!name.contains(version) || name.contains("-")) continue;
+                try (var modules = Files.newDirectoryStream(section)) {
+                    for (var module : modules) {
+                        try (var files = Files.walk(module)) {
+                            for (var file : (Iterable<Path>) files::iterator) {
+                                var relative = module.relativize(file).toString();
+                                if (relative.endsWith(".sig") && !relative.contains("$")
+                                        && !relative.equals("module-info.sig")) {
+                                    classes.add(relative.substring(0, relative.length() - ".sig".length())
+                                            .replace(File.separatorChar, '.'));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (IOException e) {
+            LOG.warning("Failed reading ct.sym for release " + release + ": " + e.getMessage());
+            return Set.of();
+        }
+        LOG.info(String.format("[perf] release_api_scan release=%d classes=%d took=%dms",
+                release, classes.size(), Duration.between(started, Instant.now()).toMillis()));
+        return Set.copyOf(classes);
+    }
 
     public static Set<String> jdkTopLevelClasses() {
         var javaHome = JavaHomeHelper.javaHome();
@@ -128,11 +82,12 @@ public class ScanClassPath {
         var started = Instant.now();
 
         var classes = new HashSet<String>();
+        var modules = 0;
         var jdkImage = openJdkImage(javaHome);
         var fs = jdkImage != null ? jdkImage : FileSystems.getFileSystem(URI.create("jrt:/"));
-        try {
-            for (var m : JDK_MODULES) {
-                var moduleRoot = fs.getPath(String.format("/modules/%s/", m));
+        try (var moduleRoots = Files.newDirectoryStream(fs.getPath("/modules"))) {
+            for (var moduleRoot : moduleRoots) {
+                modules++;
                 try (var stream = Files.walk(moduleRoot)) {
                     var it = stream.iterator();
                     while (it.hasNext()) {
@@ -147,6 +102,8 @@ public class ScanClassPath {
                 } catch (IOException ignored) {
                 }
             }
+        } catch (IOException e) {
+            LOG.warning("Failed listing JDK modules: " + e.getMessage());
         } finally {
             if (jdkImage != null) {
                 try {
@@ -159,7 +116,7 @@ public class ScanClassPath {
         LOG.info(
                 String.format(
                         "[perf] jdk_class_scan modules=%d classes=%d took=%dms",
-                        JDK_MODULES.length, classes.size(), Duration.between(started, Instant.now()).toMillis()));
+                        modules, classes.size(), Duration.between(started, Instant.now()).toMillis()));
 
         var immutable = Set.copyOf(classes);
         JDK_TOP_LEVEL_CLASSES_CACHE.put(javaHome, immutable);
@@ -218,10 +175,6 @@ public class ScanClassPath {
                         return FileVisitResult.CONTINUE;
                     }
 
-                    @Override
-                    public FileVisitResult postVisitDirectory(Path dir, IOException e) {
-                        return FileVisitResult.CONTINUE;
-                    }
                 });
                 return;
             }
