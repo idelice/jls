@@ -131,7 +131,9 @@ public class HoverProvider {
     }
 
     private String renderVariableSignature(VariableElement variable) {
-        return ElementSignatureHelper.simpleTypeName(variable.asType()) + " " + variable.getSimpleName();
+        var signature = ElementSignatureHelper.simpleTypeName(variable.asType()) + " " + variable.getSimpleName();
+        var value = variable.getConstantValue();
+        return value == null ? signature : signature + " = " + TypeNames.formatConstant(value);
     }
 
     private String getDocComment(Element element, CompileTask task) {
