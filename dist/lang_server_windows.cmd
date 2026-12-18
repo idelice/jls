@@ -1,3 +1,2 @@
 @echo off
-call %~dp0\launch_windows.cmd org.javacs.Main %*
-
+call "%~dp0launch_windows.cmd" org.javacs.Main %*

@@ -18,7 +18,9 @@ esac
 
 mkdir -p jdks/mac
 cd jdks/mac
-curl -L "https://download.java.net/java/GA/jdk${JDK_VERSION}/${JDK_BUILD_HASH}/${JDK_BUILD_NUMBER}/GPL/${ARCHIVE}" > mac.tar.gz
+URL="https://download.java.net/java/GA/jdk${JDK_VERSION}/${JDK_BUILD_HASH}/${JDK_BUILD_NUMBER}/GPL/${ARCHIVE}"
+curl -fL "$URL" > mac.tar.gz
+../../scripts/verify_sha256.sh mac.tar.gz "$URL.sha256"
 tar xzf mac.tar.gz
 rm mac.tar.gz
 mv "jdk-${JDK_VERSION}.jdk" jdk-25

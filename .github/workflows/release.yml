@@ -32,7 +32,7 @@ jobs:
         run: |
           mkdir -p staging
           cp -r dist/classpath staging/
-          cp dist/lang_server_mac.sh dist/launch_mac.sh dist/debug_adapter_mac.sh staging/
+          cp dist/jvm.options dist/lang_server_mac.sh dist/launch_mac.sh dist/debug_adapter_mac.sh staging/
           cp -r dist/mac staging/
           cp dist/VERSION staging/
           tar -czf jls-macos-aarch64.tar.gz -C staging .
@@ -43,7 +43,7 @@ jobs:
         run: |
           mkdir -p staging
           cp -r dist/classpath staging/
-          cp dist/lang_server_linux.sh dist/launch_linux.sh dist/debug_adapter_linux.sh staging/
+          cp dist/jvm.options dist/lang_server_linux.sh dist/launch_linux.sh dist/debug_adapter_linux.sh staging/
           cp -r dist/linux staging/
           cp dist/VERSION staging/
           tar -czf jls-linux-x64.tar.gz -C staging .
@@ -54,7 +54,7 @@ jobs:
         run: |
           mkdir -p staging
           cp -r dist/classpath staging/
-          cp dist/lang_server_windows.cmd dist/lang_server_windows.sh \
+          cp dist/jvm.options dist/lang_server_windows.cmd dist/lang_server_windows.sh \
              dist/launch_windows.cmd dist/launch_windows.sh \
              dist/debug_adapter_windows.cmd dist/debug_adapter_windows.sh staging/
           cp -r dist/windows staging/
