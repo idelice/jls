@@ -42,14 +42,15 @@ require('lspconfig').jls.setup({
 ## Features
 
 - **Autocomplete** — symbols, members, imports
+- **JDK completion** — class names follow the project's `--release` and configured JDK
 - **Go-to-definition** — workspace files, dependency JARs (with source), decompiled classes
 - **Find references** — all usages across workspace
 - **Find type** — find type definition
 - **Find implementation** — find implementations
 - **Type/call hierachy** — find type/call hierachy 
-- **Hover** — type information and Javadoc
+- **Hover** — type information, compile-time constants, and Javadoc
 - **Diagnostics** — shows errors/warnings from javac
-- **Workspace compile** — `java.compileWorkspace` command checks all sources and publishes their diagnostics (annotation processors don't run; Lombok is supported)
+- **Workspace compile** — `java.compileWorkspace` command checks all sources and publishes their diagnostics (annotation processors and javac plugins don't run; Lombok is supported)
 - **Signature help** — parameter info for methods and constructors
 - **Inlay hints** — parameter name hints at call sites
 - **Code actions** — refactoring, quick fixes, code generation
@@ -57,7 +58,7 @@ require('lspconfig').jls.setup({
 - **Document symbols** — outline view of classes, methods, fields
 - **Folding ranges** — collapse imports, classes, methods, blocks
 - **Formatting** — whole-document formatting
-- **Lombok** — support lombok
+- **Lombok** — generated accessors and builders, including records and hand-written partial builders
 - **JAR navigation** — go-to-definition into dependency source JARs
 - **Multi-module Gradle/Maven support** (experimental)
 
@@ -197,9 +198,11 @@ export JLS_JVM_OPTS="-Xmx1g -Xms256m"
 
 The nvim-jls client exposes a `jvm_args` config field that sets this automatically.
 
+Launchers read shared JVM flags from `jvm.options`, then apply `JLS_JVM_OPTS` in place of the default memory flags when it is set.
+
 ## Multi-Module Support (Experimental)
 
-JLS supports multi-module Maven and Gradle projects. Modules are resolved lazily — only when you open a file or navigate to a reference in another module.
+JLS supports multi-module Maven and Gradle projects. Maven resolves the whole reactor in one run per POM change, active module first, and continues resolving the rest in the background. Gradle resolves modules on demand.
 
 ### Prerequisites
 
@@ -218,14 +221,14 @@ For large reactors (50+ modules), install the [Maven Daemon](https://github.com/
 sdk install mvnd
 ```
 
-JLS auto-detects `mvnd` on PATH and uses it instead of `mvn`/`mvnw`. The daemon keeps Maven warm in memory, reducing module resolution from seconds to milliseconds after the first run.
+JLS caches the reactor result on disk, so an unchanged Maven project skips Maven on later starts. When Maven runs, JLS auto-detects `mvnd` on PATH and uses it instead of `mvn`/`mvnw`.
 
 ### Limitations
 
-- Module resolution happens on the LSP thread — the server may be briefly unresponsive during first-time resolution of many modules
+- Maven reads the reactor graph during startup, which can take several seconds on very large projects; dependency resolution then continues in the background without blocking the LSP thread
+- Gradle resolves a module synchronously on first access, which can block the LSP thread for several seconds
 - A module whose dependencies resolve only partially is still analyzed; unresolved external types are reported as errors
-- The server does not eagerly resolve all modules — only those you navigate to
-- Very large reactors (500+ modules) are supported, but the first find-references on a widely-used type may take 10-40s while modules resolve
+- Find references skip Maven modules that are still resolving and warn that results may be incomplete
 
 ## Debugging
 
@@ -296,7 +299,7 @@ Features are split across two resolution strategies and some times mixed to prov
 
 Your code is always read from source; only dependencies are read as bytecode.
 
-- Annotation processors never run (`-proc:none`), and the server emits no `.class` files.
+- Annotation processors and javac plugins never run (`-proc:none`), and the server emits no `.class` files.
 - Workspace build output (`target/classes`, `build/classes`, reactor jars, and their local-repository
   copies) is excluded from every classpath, index and navigation lookup. A stale or missing build
   cannot affect results.
@@ -331,7 +334,9 @@ The server logs to stderr. Startup prints the active JDK version.
 
 ### Find references returns incomplete results
 
-If find-references shows fewer results than expected, check the server logs for warnings like:
+If Maven modules are still resolving, find-references skips them and warns that results may be incomplete; retry after resolution finishes.
+
+A module whose external dependencies resolved only partially can also miss references that depend on those types. Check the server logs for warnings like:
 
 ```
 [module] partial_dependencies id=:some-module cause=...
@@ -343,7 +348,7 @@ re-resolve.
 
 ### Server unresponsive after opening a file
 
-On first open in a multi-module project, the server resolves the module's classpath via Maven/Gradle. This blocks the LSP thread for a few seconds. Subsequent opens of files in the same module are instant (cached).
+Startup reads the Maven reactor graph, which can take several seconds on a large project; dependency resolution then continues in the background. Gradle resolves a module's classpath synchronously on first access, so that first request can block the LSP thread for a few seconds. Later requests are cached.
 
 If the server stays unresponsive for more than 30s, check if Maven/Gradle is hanging (network issues, misconfigured repositories, or missing local artifacts).
 
@@ -357,5 +362,4 @@ processing has no declaration to resolve. Common causes:
 - A generator emits only `.class` files. Those declarations cannot be recovered from source.
 - An external dependency failed to resolve. Check the log for `partial_dependencies`.
 
-Lombok is modeled directly from source and needs no build. See the Lombok section for the forms
-that are not modeled.
+Lombok is modeled directly from source and needs no build.
