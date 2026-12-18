@@ -199,6 +199,7 @@ export JLS_JVM_OPTS="-Xmx1g -Xms256m"
 The nvim-jls client exposes a `jvm_args` config field that sets this automatically.
 
 Launchers read shared JVM flags from `jvm.options`, then apply `JLS_JVM_OPTS` in place of the default memory flags when it is set.
+The `.sh` launchers reuse an AOT startup cache keyed by the server JAR and JVM options.
 
 ## Multi-Module Support (Experimental)
 
@@ -342,9 +343,7 @@ A module whose external dependencies resolved only partially can also miss refer
 [module] partial_dependencies id=:some-module cause=...
 ```
 
-A module whose external dependencies resolved only partially can miss references that depend on
-those types. Fix the dependency (network, repository, or credentials), then save the build file to
-re-resolve.
+Fix the dependency (network, repository, or credentials), then save the build file to re-resolve.
 
 ### Server unresponsive after opening a file
 
