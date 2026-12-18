@@ -257,13 +257,15 @@ public final class ExternalBinaryDecompiler {
         private final Path outputRoot;
 
         SourceFileSaver(Path outputRoot) {
-            this.outputRoot = outputRoot;
+            this.outputRoot = outputRoot.toAbsolutePath().normalize();
         }
 
         @Override
         public void saveFolder(String path) {
+            var dir = resolve(path);
+            if (dir == null) return;
             try {
-                Files.createDirectories(resolve(path));
+                Files.createDirectories(dir);
             } catch (IOException ignored) {
             }
         }
@@ -295,19 +297,24 @@ public final class ExternalBinaryDecompiler {
         public void closeArchive(String path, String archiveName) {}
 
         private void write(String path, String entryName, String content) {
+            var dir = resolve(path);
+            if (dir == null) return;
+            var file = dir.resolve(entryName).normalize();
+            if (!file.startsWith(outputRoot)) return;
             try {
-                var file = resolve(path).resolve(entryName);
                 Files.createDirectories(file.getParent());
                 Files.writeString(file, content);
             } catch (IOException ignored) {
             }
         }
 
+        /** Names come from the class files being decompiled, so anything leaving the output root is dropped. */
         private Path resolve(String path) {
             if (path == null || path.isBlank()) {
                 return outputRoot;
             }
-            return outputRoot.resolve(path);
+            var resolved = outputRoot.resolve(path).normalize();
+            return resolved.startsWith(outputRoot) ? resolved : null;
         }
     }
 }

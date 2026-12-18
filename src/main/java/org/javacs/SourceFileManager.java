@@ -2,6 +2,7 @@ package org.javacs;
 
 import java.io.File;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.net.URI;
 import java.nio.charset.Charset;
 import java.nio.file.Files;
@@ -21,9 +22,19 @@ class SourceFileManager extends ForwardingJavaFileManager<StandardJavaFileManage
         this.workspaceType = workspaceType;
     }
 
+    /**
+     * Analysis never runs annotation processors or javac plugins. An empty processor path makes sure javac
+     * cannot load one from the class path, and saves it scanning every jar for them on each task.
+     */
     private static StandardJavaFileManager createDelegateFileManager() {
         var compiler = ServiceLoader.load(JavaCompiler.class).iterator().next();
-        return compiler.getStandardFileManager(SourceFileManager::logError, null, Charset.defaultCharset());
+        var files = compiler.getStandardFileManager(SourceFileManager::logError, null, Charset.defaultCharset());
+        try {
+            files.setLocationFromPaths(StandardLocation.ANNOTATION_PROCESSOR_PATH, List.of());
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+        return files;
     }
 
     private static void logError(Diagnostic<?> error) {

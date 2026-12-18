@@ -137,7 +137,7 @@ public final class CompileBatch implements AutoCloseable {
             var name = argument.contains("=") ? argument.substring(0, argument.indexOf('=')) : argument;
             if (operands.contains(name)) {
                 if (argument.equals(name) && i + 1 < arguments.size()) i++;
-            } else if (!argument.startsWith("-proc:") && !argument.startsWith("-A")
+            } else if (!argument.startsWith("-proc:") && !argument.startsWith("-A") && !argument.startsWith("-Xplugin")
                     && !argument.startsWith("-implicit:") && !argument.startsWith("-Xprefer:")) {
                 result.add(argument);
             }

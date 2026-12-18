@@ -560,6 +560,10 @@ public final class MavenTooling {
         try {
             var factory = DocumentBuilderFactory.newInstance();
             factory.setNamespaceAware(true);
+            // A pom never needs a DOCTYPE; refusing it blocks external entities (reading local files).
+            factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+            factory.setXIncludeAware(false);
+            factory.setExpandEntityReferences(false);
             var result = factory.newDocumentBuilder().parse(xmlFile.toFile());
             return result;
         } catch (Exception e) {
