@@ -88,11 +88,20 @@ public class FindHelper {
     public static MethodTree findMethod(
             ParseTask task, String className, String methodName, String[] erasedParameterTypes) {
         var classTree = findType(task, className);
+        // Type variables in scope: the method's own, plus every enclosing class's (inner classes see the outer's).
+        var classVariables = new HashMap<String, TypeParameterTree>();
+        for (var tree : TreePath.getPath(task.root(), classTree)) {
+            if (tree instanceof ClassTree enclosing) {
+                for (var parameter : enclosing.getTypeParameters()) {
+                    classVariables.putIfAbsent(parameter.getName().toString(), parameter);
+                }
+            }
+        }
         for (var member : classTree.getMembers()) {
             if (member.getKind() != Tree.Kind.METHOD) continue;
             var method = (MethodTree) member;
             if (!method.getName().contentEquals(methodName)) continue;
-            if (!isSameMethodType(classTree, method, erasedParameterTypes)) continue;
+            if (!isSameMethodType(classVariables, method, erasedParameterTypes)) continue;
             return method;
         }
         throw new RuntimeException("no method");
@@ -145,12 +154,12 @@ public class FindHelper {
         return true;
     }
 
-    private static boolean isSameMethodType(ClassTree owner, MethodTree candidate, String[] erasedParameterTypes) {
+    private static boolean isSameMethodType(
+            Map<String, TypeParameterTree> classVariables, MethodTree candidate, String[] erasedParameterTypes) {
         if (candidate.getParameters().size() != erasedParameterTypes.length) {
             return false;
         }
-        var typeVariables = new HashMap<String, TypeParameterTree>();
-        for (var parameter : owner.getTypeParameters()) typeVariables.put(parameter.getName().toString(), parameter);
+        var typeVariables = new HashMap<>(classVariables);
         for (var parameter : candidate.getTypeParameters()) typeVariables.put(parameter.getName().toString(), parameter);
         for (var i = 0; i < candidate.getParameters().size(); i++) {
             if (!typeMatches(candidate.getParameters().get(i).getType(), erasedParameterTypes[i], typeVariables)) {
@@ -176,15 +185,13 @@ public class FindHelper {
             return candidate.toString().equals(erasedType);
         }
         if (candidate instanceof IdentifierTree) {
-            var simpleName = candidate.toString();
-            if (erasedType.endsWith(simpleName)) {
-                return true;
-            }
-            return erasedType.equals("java.lang.Object");
+            // A nested type from a class file whose outer class is unresolved erases to Outer$Inner.
+            var erased = erasedType.replace('$', '.');
+            return erased.equals(candidate.toString()) || erased.endsWith("." + candidate);
         }
         if (candidate instanceof MemberSelectTree) {
-            var qualifiedName = candidate.toString();
-            return erasedType.equals(qualifiedName) || erasedType.endsWith("." + qualifiedName);
+            var erased = erasedType.replace('$', '.');
+            return erased.equals(candidate.toString()) || erased.endsWith("." + candidate);
         }
         if (candidate instanceof ArrayTypeTree array) {
             if (!erasedType.endsWith("[]")) return false;

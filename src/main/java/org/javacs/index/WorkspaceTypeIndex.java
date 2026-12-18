@@ -21,7 +21,6 @@ import java.net.URI;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
@@ -353,20 +352,7 @@ public class WorkspaceTypeIndex {
         if (direct.isPresent()) {
             return direct;
         }
-        return inheritedMember(qualifiedName, name, staticContext, null);
-    }
-
-    public Optional<IndexedMember> member(String qualifiedName, String name, boolean staticContext, String[] erasedParameterTypes) {
-        var type = typesByQualifiedName.get(qualifiedName);
-        if (type == null) {
-            return Optional.empty();
-        }
-        var targetKey = IndexedMember.canonicalKey(qualifiedName, CompletionItemKind.Method, name, erasedParameterTypes);
-        var direct = directMethodMember(type, staticContext, targetKey);
-        if (direct.isPresent()) {
-            return direct;
-        }
-        return inheritedMember(qualifiedName, name, staticContext, erasedParameterTypes);
+        return inheritedMember(qualifiedName, name, staticContext);
     }
 
 
@@ -445,23 +431,7 @@ public class WorkspaceTypeIndex {
         return Optional.empty();
     }
 
-    private Optional<IndexedMember> directMethodMember(IndexedType type, boolean staticContext, String targetKey) {
-        for (var member : type.members) {
-            if (staticContext != member.isStatic) {
-                continue;
-            }
-            if (member.kind != CompletionItemKind.Method) {
-                continue;
-            }
-            if (Objects.equals(targetKey, member.canonicalKey)) {
-                return Optional.of(member);
-            }
-        }
-        return Optional.empty();
-    }
-
-    private Optional<IndexedMember> inheritedMember(
-            String qualifiedName, String name, boolean staticContext, String[] erasedParameterTypes) {
+    private Optional<IndexedMember> inheritedMember(String qualifiedName, String name, boolean staticContext) {
         var visited = new ObjectLinkedOpenHashSet<String>();
         var pending = new ArrayDeque<>(directSupertypes(qualifiedName));
         while (!pending.isEmpty()) {
@@ -477,15 +447,7 @@ public class WorkspaceTypeIndex {
                 if (staticContext != member.isStatic || member.isPrivate) {
                     continue;
                 }
-                if (erasedParameterTypes != null) {
-                    if (member.kind == CompletionItemKind.Method
-                            && Objects.equals(name, member.name)
-                            && Arrays.equals(
-                                    erasedParameterTypes == null ? new String[0] : erasedParameterTypes,
-                                    member.erasedParameterTypes == null ? new String[0] : member.erasedParameterTypes)) {
-                        return Optional.of(withInheritedPriority(member));
-                    }
-                } else if (Objects.equals(name, member.name)) {
+                if (Objects.equals(name, member.name)) {
                     return Optional.of(withInheritedPriority(member));
                 }
             }
