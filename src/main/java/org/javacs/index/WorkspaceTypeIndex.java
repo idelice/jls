@@ -63,27 +63,7 @@ public class WorkspaceTypeIndex {
         public final List<String> declaredTypes;
         public final String declarationKey;
 
-        /**
-         * Immutable summary of one source file as seen by the workspace index.
-         *
-         * <p>This answers: "What simple-name and import context does this file contribute without
-         * reparsing it?"
-         *
-         * <p>Use this when a request-time resolver needs file-level visibility facts such as
-         * package, imports, static imports, or declared type names. It is the right snapshot for
-         * simple-name resolution in the current file, and the wrong snapshot for member lookup or
-         * type-graph traversal.
-         *
-         * <p>Examples:
-         *
-         * <pre>{@code
-         * sourcePath = /workspace/src/com/example/OrderService.java
-         * packageName = "com.example"
-         * imports = ["java.util.List", "java.util.stream.Collectors"]
-         * staticImports = ["java.util.Map.entry"]
-         * declaredTypes = ["com.example.OrderService", "com.example.OrderService.Builder"]
-         * }</pre>
-         */
+        /** Package, imports and declared types of one source file, for simple-name resolution without reparsing. */
         SourceFileSnapshot(
                 Path sourcePath,
                 URI sourceUri,
@@ -114,7 +94,6 @@ public class WorkspaceTypeIndex {
         for (var entry : typesByQualifiedName.entrySet()) {
             var key = entry.getKey();
             var valid = key != null && (key.contains(".") || TypeNames.isPrimitive(key));
-            assert valid : "WorkspaceTypeIndex key must be fully qualified or primitive: " + key;
             if (!valid) {
                 throw new IllegalStateException("WorkspaceTypeIndex key must be fully qualified or primitive: " + key);
             }
@@ -137,10 +116,6 @@ public class WorkspaceTypeIndex {
             owned.addAll(info.enclosingTypes);
         }
         return owned;
-    }
-
-    public Map<String, IndexedType> types() {
-        return typesByQualifiedName;
     }
 
     public int size() {
@@ -547,10 +522,8 @@ public class WorkspaceTypeIndex {
     /**
      * Build a workspace type index from parse trees only, without attribution.
      *
-     * <p>This is ~15x faster than {@link #from(CompileTask)} because it skips javac's
-     * type-attribution phase. Member type names are raw strings from the parse tree (may be simple
-     * names rather than fully qualified), but are sufficient for bootstrap completion candidate
-     * lists. The compiler resolves exact types at query time where needed.
+     * <p>Member type names are raw strings from the parse tree (may be simple names rather than fully
+     * qualified). The compiler resolves exact types at query time where needed.
      *
      * <p>Inherited members are resolved lazily at query time.
      *
@@ -581,8 +554,6 @@ public class WorkspaceTypeIndex {
         // Per-type: raw (unresolved) supertype/interface names from parse tree
         var rawSupertypes = new Object2ObjectOpenHashMap<String, String>();
         var rawInterfaces = new Object2ObjectOpenHashMap<String, List<String>>();
-        // Per-type: which source file (for import resolution in post-pass)
-        var typeSourceFile = new Object2ObjectOpenHashMap<String, Path>();
         // Members extracted per type
         var typeDirectMembers = new Object2ObjectOpenHashMap<String, Map<String, IndexedMember>>();
 
@@ -673,7 +644,6 @@ public class WorkspaceTypeIndex {
                     if (finalSourcePath != null) {
                         typeSources.put(qualified, finalSourcePath);
                         typeSourceUris.put(qualified, finalSourceUri);
-                        typeSourceFile.put(qualified, finalSourcePath);
                     }
 
                     // Store raw supertype/interface strings (resolve later)
@@ -741,36 +711,18 @@ public class WorkspaceTypeIndex {
             };
             var snapshot = sourcePath != null ? sourceFileSnapshots.get(sourcePath) : null;
 
-            // Resolve supertype
             var rawSupertype = rawSupertypes.get(qualifiedName);
             if (rawSupertype != null) {
-                if (rawSupertype.contains(".")) {
-                    typeSupertypes.put(qualifiedName, rawSupertype);
-                } else {
-                    var resolved = resolveInEnclosingScopes(rawSupertype, qualifiedName, workspaceContains);
-                    if (resolved == null && snapshot != null) {
-                        resolved = TypeNames.resolveSimpleName(
-                                rawSupertype, snapshot.packageName, snapshot.imports, workspaceContains).orElse(null);
-                    }
-                    if (resolved != null) typeSupertypes.put(qualifiedName, resolved);
-                }
+                var resolved = resolveSupertype(rawSupertype, qualifiedName, snapshot, workspaceContains);
+                if (resolved != null) typeSupertypes.put(qualifiedName, resolved);
             }
 
-            // Resolve interfaces
             var rawIfaceList = rawInterfaces.get(qualifiedName);
             if (rawIfaceList != null) {
                 var resolved = new ArrayList<String>();
                 for (var rawIface : rawIfaceList) {
-                    if (rawIface.contains(".")) {
-                        resolved.add(rawIface);
-                    } else {
-                        var r = resolveInEnclosingScopes(rawIface, qualifiedName, workspaceContains);
-                        if (r == null && snapshot != null) {
-                            r = TypeNames.resolveSimpleName(
-                                    rawIface, snapshot.packageName, snapshot.imports, workspaceContains).orElse(null);
-                        }
-                        if (r != null) resolved.add(r);
-                    }
+                    var r = resolveSupertype(rawIface, qualifiedName, snapshot, workspaceContains);
+                    if (r != null) resolved.add(r);
                 }
                 typeInterfacesList.put(qualifiedName, Collections.unmodifiableList(resolved));
             }
@@ -812,6 +764,18 @@ public class WorkspaceTypeIndex {
         return new WorkspaceTypeIndex(
                 Collections.unmodifiableMap(typeEntries),
                 Collections.unmodifiableMap(finalizedSourceFiles));
+    }
+
+    /** A qualified name stays as written; a simple one resolves via enclosing types, then the file's imports. */
+    private static String resolveSupertype(
+            String raw, String qualifiedName, SourceFileSnapshot snapshot, Predicate<String> workspaceContains) {
+        if (raw.contains(".")) return raw;
+        var resolved = resolveInEnclosingScopes(raw, qualifiedName, workspaceContains);
+        if (resolved == null && snapshot != null) {
+            resolved = TypeNames.resolveSimpleName(raw, snapshot.packageName, snapshot.imports, workspaceContains)
+                    .orElse(null);
+        }
+        return resolved;
     }
 
     private static void addToken(ObjectOpenHashSet<String> fileTokens, CharSequence name) {
