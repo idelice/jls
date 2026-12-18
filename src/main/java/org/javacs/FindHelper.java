@@ -10,6 +10,7 @@ import com.sun.source.tree.MethodTree;
 import com.sun.source.tree.ParameterizedTypeTree;
 import com.sun.source.tree.PrimitiveTypeTree;
 import com.sun.source.tree.Tree;
+import com.sun.source.tree.TypeParameterTree;
 import com.sun.source.tree.VariableTree;
 import com.sun.source.util.TreePath;
 import com.sun.source.util.Trees;
@@ -21,6 +22,7 @@ import java.net.URL;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -90,7 +92,7 @@ public class FindHelper {
             if (member.getKind() != Tree.Kind.METHOD) continue;
             var method = (MethodTree) member;
             if (!method.getName().contentEquals(methodName)) continue;
-            if (!isSameMethodType(method, erasedParameterTypes)) continue;
+            if (!isSameMethodType(classTree, method, erasedParameterTypes)) continue;
             return method;
         }
         throw new RuntimeException("no method");
@@ -143,21 +145,32 @@ public class FindHelper {
         return true;
     }
 
-    private static boolean isSameMethodType(MethodTree candidate, String[] erasedParameterTypes) {
+    private static boolean isSameMethodType(ClassTree owner, MethodTree candidate, String[] erasedParameterTypes) {
         if (candidate.getParameters().size() != erasedParameterTypes.length) {
             return false;
         }
+        var typeVariables = new HashMap<String, TypeParameterTree>();
+        for (var parameter : owner.getTypeParameters()) typeVariables.put(parameter.getName().toString(), parameter);
+        for (var parameter : candidate.getTypeParameters()) typeVariables.put(parameter.getName().toString(), parameter);
         for (var i = 0; i < candidate.getParameters().size(); i++) {
-            if (!typeMatches(candidate.getParameters().get(i).getType(), erasedParameterTypes[i])) {
+            if (!typeMatches(candidate.getParameters().get(i).getType(), erasedParameterTypes[i], typeVariables)) {
                 return false;
             }
         }
         return true;
     }
 
-    private static boolean typeMatches(Tree candidate, String erasedType) {
+    /** A type variable erases to its first bound, e.g. {@code <T extends CharSequence> T...} to {@code CharSequence[]}. */
+    private static boolean typeMatches(Tree candidate, String erasedType, Map<String, TypeParameterTree> typeVariables) {
+        if (candidate instanceof IdentifierTree && typeVariables.get(candidate.toString()) instanceof TypeParameterTree variable) {
+            var bounds = variable.getBounds();
+            if (bounds.isEmpty()) return erasedType.equals("java.lang.Object");
+            var others = new HashMap<>(typeVariables);
+            others.remove(candidate.toString());
+            return typeMatches(bounds.get(0), erasedType, others);
+        }
         if (candidate instanceof ParameterizedTypeTree parameterized) {
-            return typeMatches(parameterized.getType(), erasedType);
+            return typeMatches(parameterized.getType(), erasedType, typeVariables);
         }
         if (candidate instanceof PrimitiveTypeTree) {
             return candidate.toString().equals(erasedType);
@@ -176,7 +189,7 @@ public class FindHelper {
         if (candidate instanceof ArrayTypeTree array) {
             if (!erasedType.endsWith("[]")) return false;
             var erasedElement = erasedType.substring(0, erasedType.length() - "[]".length());
-            return typeMatches(array.getType(), erasedElement);
+            return typeMatches(array.getType(), erasedElement, typeVariables);
         }
         return true;
     }
